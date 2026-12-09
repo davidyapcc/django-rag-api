@@ -201,7 +201,7 @@ def test_delivery_callback_transient_error_returns_502_and_keeps_pending(client,
     assert not Chunk.objects.filter(document=pending_doc).exists()
 
 
-def test_delivery_callback_permanent_error_marks_failed_and_returns_200(client, pending_doc, monkeypatch):
+def test_delivery_callback_permanent_error_ingests_keyword_only(client, pending_doc, monkeypatch):
     def permanent_boom(self, texts):
         raise ProviderError("invalid request", transient=False)
 
@@ -209,9 +209,11 @@ def test_delivery_callback_permanent_error_marks_failed_and_returns_200(client, 
     resp = _signed_post(client, "/api/v1/tasks/ingest/", {"document_id": pending_doc.pk})
     assert resp.status_code == 200
     pending_doc.refresh_from_db()
-    assert pending_doc.status == Document.Status.FAILED
-    assert pending_doc.error == "invalid request"
-    assert not Chunk.objects.filter(document=pending_doc).exists()
+    # Retrying can't fix it, so the Document is stored for keyword search instead of failing.
+    assert pending_doc.status == Document.Status.READY
+    assert pending_doc.error == "" and pending_doc.embedding_tokens == 0
+    chunks = Chunk.objects.filter(document=pending_doc)
+    assert chunks.exists() and not chunks.filter(embedding__isnull=False).exists()
 
 
 def test_delivery_callback_budget_exhausted_marks_failed_without_provider_call(

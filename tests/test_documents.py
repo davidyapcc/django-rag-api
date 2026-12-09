@@ -63,7 +63,7 @@ def test_bad_encoding_is_unprocessable(auth_api):
     assert resp.status_code == 422
 
 
-def test_embedding_failure_leaves_no_partial_chunks(user, monkeypatch):
+def test_permanent_embedding_failure_stores_every_chunk_without_a_vector(user, monkeypatch):
     from apps.documents.services import Upload, ingest
 
     real_embed = providers.FakeProvider.embed
@@ -81,8 +81,11 @@ def test_embedding_failure_leaves_no_partial_chunks(user, monkeypatch):
     body = "\n\n".join(f"Paragraph {i}: " + ("word " * 120) for i in range(70)).encode()
     doc = ingest(user, Upload("big.txt", "text/plain", body))
     doc.refresh_from_db()
-    assert doc.status == Document.Status.FAILED
-    assert not Chunk.objects.filter(document=doc).exists()
+    # Keyword-only, and never half embedded: the first batch's vectors are dropped too.
+    assert doc.status == Document.Status.READY
+    chunks = Chunk.objects.filter(document=doc)
+    assert chunks.count() == doc.chunk_count > 64
+    assert not chunks.filter(embedding__isnull=False).exists()
 
 
 def test_list_retrieve_chunks_delete(auth_api, uploaded):

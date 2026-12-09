@@ -70,7 +70,7 @@ class RetrievedChunk:
 
 
 def _vector_gate(owner, question_vector, top_k, max_distance, document_ids) -> list[tuple[int, float]]:
-    qs = Chunk.objects.filter(owner=owner)
+    qs = Chunk.objects.filter(owner=owner, embedding__isnull=False)
     if document_ids:
         qs = qs.filter(document_id__in=document_ids)
     rows = (
