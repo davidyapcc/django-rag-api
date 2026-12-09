@@ -244,3 +244,19 @@ def test_openai_rewrite_is_a_content_free_genai_span(spans, openai_provider):
     assert span.name == "chat gpt-test"
     assert span.attributes["gen_ai.usage.input_tokens"] == 100
     assert "secret" not in f"{span.name} {dict(span.attributes or {})}"
+
+
+def test_openai_embed_failure_logs_status_and_code_but_no_message(openai_provider, caplog):
+    response = MagicMock(status_code=429, headers={})
+    body = {"code": "some_limit", "type": "requests", "message": "secret text"}
+    openai_provider.client.embeddings.create.side_effect = openai.APIStatusError(
+        "secret text", response=response, body=body
+    )
+    with pytest.raises(ProviderError):
+        openai_provider.embed(["secret text"])
+    openai_provider.client.embeddings.create.side_effect = openai.OpenAIError("secret text")
+    with pytest.raises(ProviderError):
+        openai_provider.embed(["secret text"])
+    assert "status=429 code=some_limit type=requests" in caplog.text
+    assert "error=OpenAIError" in caplog.text
+    assert "secret text" not in caplog.text
