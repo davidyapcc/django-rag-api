@@ -20,7 +20,7 @@ from apps.documents.models import Document
 from apps.documents.samples import SUGGESTED_AGENT_QUESTIONS, SUGGESTED_QUESTIONS, load_samples
 from apps.documents.services import DuplicateDocumentError, IngestionError, Upload, ingest
 from apps.qa.agent import run_agent
-from apps.qa.models import Query
+from apps.qa.models import AgentRun, Query
 from apps.qa.services import PredecessorNotFoundError, ask
 from rag.extraction import SUPPORTED_EXTENSIONS
 from rag.providers import ProviderError
@@ -63,9 +63,16 @@ def _documents_context(request: HttpRequest) -> dict:
 
 
 def _history_context(request: HttpRequest) -> dict:
+    """The Owner's latest Queries and Agent runs together, with what both have cost."""
     queries = Query.objects.filter(owner_id=request.user.pk)
-    totals = queries.aggregate(n=Count("id"), cost=Sum("cost_usd"))
-    return {"queries": queries[:10], "totals": totals}
+    runs = AgentRun.objects.filter(owner_id=request.user.pk)
+    totals = [qs.aggregate(n=Count("id"), cost=Sum("cost_usd")) for qs in (queries, runs)]
+    latest: list[Query | AgentRun] = [*queries[:10], *runs[:10]]
+    recent = sorted(latest, key=lambda r: r.created_at, reverse=True)[:10]
+    return {
+        "queries": recent,
+        "totals": {"n": sum(t["n"] for t in totals), "cost": sum(t["cost"] or 0 for t in totals)},
+    }
 
 
 @login_required
@@ -163,7 +170,10 @@ def ask_view(request: HttpRequest) -> HttpResponse:
             ctx["error"] = str(exc)
         except ProviderError:
             ctx["error"] = "The language model is unavailable. Try again shortly."
-        return render(request, "web/partials/agent_answer.html", ctx)
+        response = render(request, "web/partials/agent_answer.html", ctx)
+        if "run" in ctx:
+            response["HX-Trigger"] = "query-created"  # refresh the history panel
+        return response
     else:
         try:
             ctx["query"] = ask(

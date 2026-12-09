@@ -1,5 +1,3 @@
-from decimal import Decimal
-
 from django.db.models import Count, Sum
 from drf_spectacular.utils import extend_schema
 from rest_framework import generics, mixins, status, viewsets
@@ -52,15 +50,14 @@ class QueryViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Ge
     @extend_schema(responses={200: UsageSummarySerializer})
     @action(detail=False, methods=["get"])
     def usage(self, request: Request) -> Response:
-        totals = Query.objects.filter(owner_id=request.user.pk).aggregate(
-            queries=Count("id"),
-            input_tokens=Sum("input_tokens"),
-            output_tokens=Sum("output_tokens"),
-            embedding_tokens=Sum("embedding_tokens"),
-            cost_usd=Sum("cost_usd"),
+        """Tokens and cost of the Owner's Queries and Agent runs together."""
+        sums = {f: Sum(f) for f in ("input_tokens", "output_tokens", "embedding_tokens", "cost_usd")}
+        queries, runs = (
+            model.objects.filter(owner_id=request.user.pk).aggregate(n=Count("id"), **sums)
+            for model in (Query, AgentRun)
         )
-        data = {k: v or 0 for k, v in totals.items()}
-        data["cost_usd"] = totals["cost_usd"] or Decimal(0)
+        data = {f: (queries[f] or 0) + (runs[f] or 0) for f in sums}
+        data |= {"queries": queries["n"], "agent_runs": runs["n"]}
         return Response(UsageSummarySerializer(data).data)
 
 
@@ -69,13 +66,13 @@ class AgentRunViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets
     before answering. Each run records its tool calls, Citations and cost."""
 
     serializer_class = AgentRunSerializer
+    throttle_scope = "agent"
 
     def get_queryset(self):
         return AgentRun.objects.filter(owner=self.request.user).prefetch_related("cited_chunks__document")
 
     def get_throttles(self):
-        self.throttle_scope = "agent" if self.action == "create" else ""
-        return super().get_throttles() if self.action == "create" else []
+        return super().get_throttles() if self.action == "create" else []  # reads aren't throttled
 
     @extend_schema(
         request=AgentRunRequestSerializer,

@@ -21,6 +21,7 @@ spec:
           args:
             - config.wsgi:application
             - --bind=0.0.0.0:8000
+            - --threads=4
             - --timeout=60
             - --access-logfile=-
           {{- include "rag.env" . | nindent 10 }}

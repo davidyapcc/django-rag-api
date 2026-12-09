@@ -53,6 +53,7 @@ class QuerySerializer(serializers.ModelSerializer):
 
 class UsageSummarySerializer(serializers.Serializer):
     queries = serializers.IntegerField()
+    agent_runs = serializers.IntegerField()
     input_tokens = serializers.IntegerField()
     output_tokens = serializers.IntegerField()
     embedding_tokens = serializers.IntegerField()

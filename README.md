@@ -16,8 +16,8 @@ Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github
 - **Ingestion:** upload `.txt`, `.md` or `.pdf`, then the API extracts text, stores the Document as `pending`, and enqueues an ingestion task (via Upstash QStash in production, `ImmediateBackend` locally and in tests). The task splits the text into overlapping chunks, embeds them and stores the vectors in Postgres (HNSW index, cosine distance) alongside a generated full-text column (GIN index), flipping the Document to `ready` in one transaction. Duplicate uploads are detected by SHA-256.
 - **Ask:** **hybrid retrieval** for that user only: a chunk is a candidate if it is near the question's embedding **or** contains most of the question's terms (so exact names, codes and ids that embeddings miss still match), and reciprocal rank fusion orders the candidates. The LLM then answers using **structured output** (`answer` + `cited_chunk_ids`). Citations are checked against the retrieved set, so a hallucinated id never reaches the client.
 - **Follow-ups:** a question can name one of the Owner's earlier Queries as its predecessor ("and the notice period?"). One extra model call rewrites it into a standalone question from the last 3 Queries in the chain (questions and answers, fenced as data), then retrieval and answering run unchanged on that question. Earlier answers never reach the answering model, so every answer still rests only on Chunks retrieved for it. The rewrite's tokens and cost count toward the Query, the Demo budget and the Allowance. See [ADR 0005](docs/adr/0005-follow-ups-rewrite-the-question.md).
-- **Research agent:** for multi-part questions, `POST /api/v1/agent/runs/` hands the model tools instead of one retrieval: `search_documents` (the same hybrid search), `read_chunks`, `list_documents`, `calculate` and `final_answer`. The model plans its own searches across several steps (Claude Haiku 5.5 by default, or OpenAI, or the offline fake). The loop is hand-written so the service's rules hold inside it: tools are bound to the Owner, every model call and embedding goes through the Demo budget and Allowance, only Chunks a tool showed the model can be cited, and runs stop at 6 model calls and 12 tool calls. Each Agent run records its tool calls, Citations, tokens and cost. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
-- **Cost and usage logging:** every query records input/output/embedding tokens, USD cost and latency. `GET /queries/usage/` totals them.
+- **Research agent:** for multi-part questions, `POST /api/v1/agent/runs/` hands the model tools instead of one retrieval: `search_documents` (the same hybrid search), `read_chunks`, `list_documents`, `calculate` and `final_answer`. The model plans its own searches across several steps (Claude Haiku 5.5 by default, or the offline fake). The loop is hand-written so the service's rules hold inside it: tools are bound to the Owner, every model call and embedding goes through the Demo budget and Allowance, only Chunks a tool showed the model can be cited, and runs stop at 6 model calls, 12 tool calls or 30 seconds. Each Agent run records its tool calls, Citations, tokens and cost. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
+- **Cost and usage logging:** every Query and Agent run records input/output/embedding tokens, USD cost and latency. `GET /queries/usage/` totals both.
 - **Tracing (optional):** OpenTelemetry spans for each request, each pipeline stage (extract, chunk, embed, store; rewrite for a Follow-up, embed, retrieve, answer), each Agent run (`invoke_agent`, one `agent.step` per model call, one `execute_tool` per tool call), every database query, and every OpenAI and Claude call (named and attributed per the GenAI semantic conventions: model, tokens, finish reason). Spans carry tokens, cost and distances, SQL with placeholders only, and never question, answer or document text, or titles. Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 - **Error tracking (optional):** Sentry captures unhandled errors and logged exceptions with stack traces, tagged with the OpenTelemetry trace id so an error links to its trace. Events are scrubbed to the same rule as spans: exception messages, log arguments, request bodies, query strings and local variables never leave the service. Off unless `SENTRY_DSN` is set.
 - **Guardrails:** relevance cut-offs on both retrieval gates mean the model is never called when nothing relevant is retrieved. Retrieved text is fenced and treated as data, not instructions (prompt-injection hygiene). There are per-user rate limits on `/ask` and uploads, and an upload size cap.
@@ -41,7 +41,7 @@ flowchart LR
     QA -->|structured answer + citations| P
     QA --> LOG[(Query log<br/>tokens, cost, latency)]
     API --> AG[Agent loop]
-    AG -->|tool calls| M[(Agent model<br/>Claude, OpenAI or Fake)]
+    AG -->|tool calls| M[(Agent model<br/>Claude or Fake)]
     AG -->|search_documents, read_chunks: owner-scoped| DB
     AG --> RUNS[(Agent runs<br/>steps, citations, cost)]
 ```
@@ -53,7 +53,7 @@ flowchart LR
 | Guests, the Demo budget and Allowances | `apps/accounts/services.py`, `apps/core/budget.py` |
 | Business logic (ingest, retrieve, answer) | `apps/documents/services.py`, `apps/qa/services.py` |
 | Research agent: tools, loop, guards | `apps/qa/agent.py` |
-| Agent models: Claude, OpenAI and Fake tool-calling adapters | `rag/agent_models.py` |
+| Agent models: Claude and Fake tool-calling adapters | `rag/agent_models.py` |
 | Push-queue task backend & QStash signature checks | `apps/documents/qstash.py` |
 | Provider interface + OpenAI and Fake implementations | `rag/providers.py` |
 | Chunking, extraction, pricing, pipeline spans | `rag/` |
@@ -63,7 +63,7 @@ flowchart LR
 
 ## Web UI
 
-`/` is the landing page. "Try it as a guest" creates a throwaway account and opens `/app/`, which has three panels: **Documents** (load samples, upload, delete), **Ask** (answer, expandable citations, tokens, cost and latency, and "Ask a follow-up", which shows the standalone question it searched for; switch on **Agent mode** to have the research agent answer, with each tool call it made listed under the answer) and **History** (recent questions and total cost).
+`/` is the landing page. "Try it as a guest" creates a throwaway account and opens `/app/`, which has three panels: **Documents** (load samples, upload, delete), **Ask** (answer, expandable citations, tokens, cost and latency, and "Ask a follow-up", which shows the standalone question it searched for; switch on **Agent mode** to have the research agent answer, with each tool call it made listed under the answer) and **History** (recent questions, Agent runs included, and total cost).
 
 The pages use Django session login and call the same service functions as the API, so tenant isolation, citation checks, rate limits, the Demo budget and Allowances apply to both. Guests get smaller limits (5 documents, 500 KB per upload). Expired Guests are deleted whenever a new Guest is created, since the free host has no scheduler; `manage.py purge_guests` does the same on demand. The domain vocabulary lives in [`CONTEXT.md`](CONTEXT.md).
 
@@ -82,7 +82,7 @@ Interactive docs are at `/api/docs/` (OpenAPI 3 via drf-spectacular).
 | GET | `/api/v1/documents/{id}/chunks/` | Inspect how a document was chunked |
 | POST | `/api/v1/ask/` | `{"question": "...", "document_ids": [..], "top_k": 5, "predecessor": 12}` (`predecessor` optional: makes it a Follow-up, 404 if it isn't your Query; `409` if `document_ids` includes a non-ready Document) |
 | GET | `/api/v1/queries/` | Query history with citations and cost |
-| GET | `/api/v1/queries/usage/` | Token and cost totals |
+| GET | `/api/v1/queries/usage/` | Token and cost totals (Queries and Agent runs) |
 | POST | `/api/v1/agent/runs/` | `{"question": "...", "document_ids": [..]}`: the research agent answers (`201` with `status`, `answer`, `citations`, `steps`, tokens, cost; `429` when the budget is spent, `502` if the model fails) |
 | GET | `/api/v1/agent/runs/`, `/api/v1/agent/runs/{id}/` | Your Agent runs |
 | GET | `/api/v1/health/` | Liveness + DB check |

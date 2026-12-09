@@ -161,6 +161,28 @@ def test_provider_failure_returns_502_and_keeps_the_run(auth_api, user, scripted
     assert saved.model_calls == 2 and saved.cost_usd > 0  # the first call's spend is kept
 
 
+def test_a_cut_off_model_call_is_still_charged(auth_api, user, scripted, paid):
+    """The vendor bills a response that was refused or hit the output limit, so the budget must too."""
+    scripted(lambda _r: AgentTurn("", [], "m", Usage(100, 16000), "max_tokens", unusable="cut off"))
+    before = budget.spent_today()
+    resp = auth_api.post("/api/v1/agent/runs/", {"question": "write a very long essay"}, format="json")
+    assert resp.status_code == 502
+    saved = AgentRun.objects.get(owner=user)
+    assert saved.status == AgentRun.Status.FAILED
+    assert saved.cost_usd > Decimal("0.03")  # 16000 output tokens at the scripted price
+    assert budget.spent_today() - before == saved.cost_usd
+    assert budget.spent_today_by(user) == saved.cost_usd
+
+
+def test_usage_totals_include_agent_runs(auth_api, uploaded):
+    auth_api.post("/api/v1/ask/", {"question": "What grind does a French press need?"}, format="json")
+    run = auth_api.post("/api/v1/agent/runs/", {"question": QUESTION}, format="json").json()
+    usage = auth_api.get("/api/v1/queries/usage/").json()
+    assert (usage["queries"], usage["agent_runs"]) == (1, 1)
+    assert Decimal(usage["cost_usd"]) > Decimal(run["cost_usd"]) > 0
+    assert usage["input_tokens"] > run["input_tokens"]
+
+
 # --- loop guards -----------------------------------------------------------------------------
 
 
@@ -243,6 +265,31 @@ def test_step_limit_stops_a_model_that_never_answers(user, scripted, settings):
     assert run.status == AgentRun.Status.STEP_LIMIT
     assert run.model_calls == 3
     assert run.cited_chunks.count() == 0
+
+
+def test_the_model_is_warned_before_its_last_step_and_late_tool_calls_do_not_run(user, scripted, settings):
+    settings.AGENT_MAX_STEPS = 3
+    model = scripted(turn(call("calculate", expression="1 + 1")))
+    run = run_agent(user, "q")
+    assert run.status == AgentRun.Status.STEP_LIMIT
+    assert model.session.reminders == [agent_module.LAST_STEP]  # sent once, after step 2's results
+    assert [s["step"] for s in run.steps] == [1, 2]  # step 3 asked for a tool nobody could read
+
+
+def test_a_warned_model_can_still_answer_on_its_last_step(user, scripted, settings):
+    settings.AGENT_MAX_STEPS = 2
+    scripted(turn(call("calculate", expression="1 + 1")), turn(final("2", [])))
+    run = run_agent(user, "q")
+    assert (run.status, run.answer, run.model_calls) == (AgentRun.Status.ANSWERED, "2", 2)
+
+
+def test_time_limit_stops_before_another_model_call(user, scripted, settings):
+    settings.AGENT_MAX_SECONDS = 0
+    model = scripted(turn(final("never asked", [])))
+    run = run_agent(user, "q")
+    assert run.status == AgentRun.Status.STEP_LIMIT
+    assert run.model_calls == 0 and model.session.calls == 0
+    assert run.cost_usd == 0
 
 
 def test_tool_call_limit_refuses_extra_calls(user, scripted, settings):
@@ -361,7 +408,19 @@ def test_calculate(expression, expected):
 
 @pytest.mark.parametrize(
     "expression",
-    ["__import__('os')", "a + 1", "9 ** 9 ** 9", "1 / 0", "True + 1", "1 +", "[1, 2]", "'a' * 3"],
+    [
+        "__import__('os')",
+        "a + 1",
+        "9 ** 9 ** 9",
+        "1 / 0",
+        "True + 1",
+        "1 +",
+        "[1, 2]",
+        "'a' * 3",
+        "(-8) ** 0.5",  # complex
+        " * ".join(["999999 ** 10"] * 6) + " / 2",  # too large for a float
+        " * ".join(["999999 ** 10"] * 6) + " % 1.5",
+    ],
 )
 def test_calculate_rejects(expression):
     with pytest.raises(agent_module.ToolError):

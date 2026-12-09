@@ -40,7 +40,7 @@ class AgentRun(models.Model):
 
     class Status(models.TextChoices):
         ANSWERED = "answered"  # the model called final_answer (an Abstention included)
-        STEP_LIMIT = "step_limit"  # AGENT_MAX_STEPS or AGENT_MAX_TOOL_CALLS ran out first
+        STEP_LIMIT = "step_limit"  # AGENT_MAX_STEPS, _TOOL_CALLS or _SECONDS ran out first
         BUDGET = "budget"  # the Demo budget or the Allowance ran out mid-run
         FAILED = "failed"  # the provider failed mid-run; the spend so far is still recorded
 

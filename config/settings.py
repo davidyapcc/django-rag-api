@@ -19,7 +19,7 @@ env = environ.Env(
     CHAT_INPUT_PRICE_PER_MTOK=(float, 0.10),
     CHAT_OUTPUT_PRICE_PER_MTOK=(float, 0.50),
     EMBEDDING_PRICE_PER_MTOK=(float, 0.02),
-    # The research agent's tool-calling model: "fake", "anthropic" or "openai" (OPENAI_CHAT_MODEL).
+    # The research agent's tool-calling model: "fake" or "anthropic".
     AGENT_PROVIDER=(str, "fake"),
     ANTHROPIC_API_KEY=(str, ""),
     ANTHROPIC_MODEL=(str, "claude-haiku-5-5"),
@@ -30,6 +30,7 @@ env = environ.Env(
     ANTHROPIC_OUTPUT_PRICE_PER_MTOK=(float, 0.50),
     AGENT_MAX_STEPS=(int, 6),
     AGENT_MAX_TOOL_CALLS=(int, 12),
+    AGENT_MAX_SECONDS=(int, 30),
     AGENT_MAX_OUTPUT_TOKENS=(int, 16000),
     MAX_UPLOAD_BYTES=(int, 2 * 1024 * 1024),
     RAG_TOP_K=(int, 5),
@@ -180,6 +181,7 @@ ANTHROPIC_INPUT_PRICE_PER_MTOK = env("ANTHROPIC_INPUT_PRICE_PER_MTOK")
 ANTHROPIC_OUTPUT_PRICE_PER_MTOK = env("ANTHROPIC_OUTPUT_PRICE_PER_MTOK")
 AGENT_MAX_STEPS = env("AGENT_MAX_STEPS")  # model calls per Agent run
 AGENT_MAX_TOOL_CALLS = env("AGENT_MAX_TOOL_CALLS")
+AGENT_MAX_SECONDS = env("AGENT_MAX_SECONDS")  # no new model call starts after this long
 AGENT_MAX_OUTPUT_TOKENS = env("AGENT_MAX_OUTPUT_TOKENS")  # per model call, thinking included
 MAX_UPLOAD_BYTES = env("MAX_UPLOAD_BYTES")
 RAG_TOP_K = env("RAG_TOP_K")

@@ -25,6 +25,7 @@ A change is done when every gate in `.github/workflows/ci.yml` passes locally: r
 
 ## Gotchas
 
+- gunicorn runs threaded workers (`--threads 4`, in the Dockerfile and the Helm Deployment). An Agent run makes several model calls and can outlast `--timeout`; a sync worker would be killed mid-run and would block every other request meanwhile. Keep module-level state thread-safe.
 - Liveness (`/api/v1/health/live/`) must never touch the database or another dependency; only readiness (`/api/v1/health/`) does. Otherwise a database outage restarts every pod. The Helm Deployment overrides the image `CMD` (which migrates, for Render) to start gunicorn only; keep migrations in the hook Job.
 - `EMBEDDING_DIM` is baked into the `Chunk.embedding` column. Changing it needs a migration and re-embedding every document.
 - Chunk size, `max_distance`, `RAG_MIN_TEXT_COVERAGE` (the full-text gate, ADR 0004) and the eval thresholds in `apps/qa/management/commands/run_eval.py` move together: tune retrieval against the eval, and raise a threshold only when the eval clears it with margin.

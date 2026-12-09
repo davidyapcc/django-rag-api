@@ -9,7 +9,7 @@ from django.utils import timezone
 from apps.accounts.models import Guest
 from apps.core.models import DailySpend, OwnerDailySpend
 from apps.documents.models import Document
-from apps.qa.models import Query
+from apps.qa.models import AgentRun, Query
 from rag import providers
 from rag.providers import ProviderError
 
@@ -240,6 +240,14 @@ def test_agent_mode_answers_and_shows_its_steps(guest_client):
     assert b"sourdough.md" in resp.content and b"coffee-brewing.md" in resp.content
     assert b"2 model calls, 2 tool calls" in resp.content
     assert b"search_documents" in resp.content
+    assert resp["HX-Trigger"] == "query-created"
+
+    guest_client.post("/app/ask/", {"question": "What grind does a French press need?"})
+    history = guest_client.get("/app/history/").content
+    assert b"2 questions" in history
+    assert b"Agent \xc2\xb7 " in history and b"bulk fermentation" in history
+    spent = Query.objects.get().cost_usd + AgentRun.objects.get().cost_usd
+    assert f"${spent:.6f} total".encode() in history
 
 
 def test_agent_mode_errors_are_friendly(guest_client, settings, monkeypatch):

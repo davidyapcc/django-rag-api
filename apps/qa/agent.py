@@ -3,7 +3,8 @@
 The model plans its own searches; this module owns everything else. Each tool is bound to the
 Owner here, so the model can't name another Owner's data. Every model call and every embedding
 goes through the Demo budget and the Allowance. Only Chunks a tool actually showed the model
-can be cited. The loop stops at AGENT_MAX_STEPS model calls or AGENT_MAX_TOOL_CALLS tool calls.
+can be cited. The loop stops at AGENT_MAX_STEPS model calls, AGENT_MAX_TOOL_CALLS tool calls or
+AGENT_MAX_SECONDS, whichever comes first.
 See ADR 0007.
 """
 
@@ -53,6 +54,7 @@ on. Cite only chunk ids that appeared in tool results. If the documents don't co
 say you don't know and cite nothing."""
 
 REMINDER = "Call final_answer now with your answer and the ids of the chunks you used."
+LAST_STEP = f"You have one step left. {REMINDER}"
 STEP_LIMIT_ANSWER = "I couldn't finish researching this within the step limit. Try a narrower question."
 
 
@@ -202,6 +204,10 @@ def calculate(expression: str) -> float | int:
         result = ev(tree)
     except ZeroDivisionError as exc:
         raise ToolError("division by zero") from exc
+    except OverflowError as exc:
+        raise ToolError("result too large") from exc
+    if isinstance(result, complex):  # (-8) ** 0.5
+        raise ToolError("result is not a real number")
     return round(result, 10) if isinstance(result, float) else result
 
 
@@ -225,7 +231,6 @@ class _Run:
     embedding_tokens: int = 0
     cost: Decimal = field(default_factory=Decimal)
     model_calls: int = 0
-    tool_errors: int = 0
 
     def charge(self, cost: Decimal) -> None:
         self.cost += cost
@@ -238,8 +243,7 @@ class _Run:
         if self.document_ids:
             docs = docs.filter(pk__in=self.document_ids)
         rows = [
-            f'<document id="{d.pk}" chunks="{d.chunks.count()}">{html.escape(d.title)}</document>'
-            for d in docs
+            f'<document id="{d.pk}" chunks="{d.chunk_count}">{html.escape(d.title)}</document>' for d in docs
         ]
         return ("\n".join(rows) or "No documents are ready."), len(rows)
 
@@ -333,7 +337,6 @@ def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
             content, count = fn(run, args)
             result = ToolResult(call.id, content)
         except ToolError as exc:
-            run.tool_errors += 1
             result = ToolResult(call.id, str(exc), is_error=True)
         set_attributes(span, tool__is_error=result.is_error, tool__result_count=count)
     run.steps.append(
@@ -397,7 +400,10 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
     reminded = False
 
     try:
-        while run.model_calls < settings.AGENT_MAX_STEPS:
+        while (
+            run.model_calls < settings.AGENT_MAX_STEPS
+            and time.monotonic() - started < settings.AGENT_MAX_SECONDS
+        ):
             if run.model_calls:  # the first check is in run_agent, where it may raise
                 try:
                     budget.ensure_available(owner)
@@ -413,6 +419,8 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
                     tool_call_count=len(turn.tool_calls),
                     finish_reason=turn.finish_reason,
                 )
+            if turn.unusable:  # refused or cut off: already charged above, so the spend is kept
+                raise ProviderError(turn.unusable, transient=False)
 
             final = next((c for c in turn.tool_calls if c.name == FINAL_ANSWER), None)
             if final is not None:
@@ -422,7 +430,6 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
                     session.add_tool_results(
                         [ToolResult(c.id, "invalid final_answer arguments", True) for c in turn.tool_calls]
                     )
-                    run.tool_errors += 1
                     continue
                 status, answer, cited = AgentRun.Status.ANSWERED, args.answer, args.cited_chunk_ids
                 break
@@ -436,6 +443,8 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
                 session.add_reminder(REMINDER)
                 continue
 
+            if run.model_calls >= settings.AGENT_MAX_STEPS:
+                break  # no model call is left to read the results, so don't run the tools
             budget_left = settings.AGENT_MAX_TOOL_CALLS - len(run.steps)
             results = []
             for i, call in enumerate(turn.tool_calls):
@@ -444,6 +453,8 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
                     continue
                 results.append(_execute(run, call, run.model_calls))
             session.add_tool_results(results)
+            if run.model_calls == settings.AGENT_MAX_STEPS - 1:
+                session.add_reminder(LAST_STEP)
     except _Stop as stop:
         status, answer, cited = stop.status, "The demo budget ran out before I could finish.", []
     except ProviderError as exc:
@@ -474,7 +485,7 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
         status,
         run.model_calls,
         len(run.steps),
-        run.tool_errors,
+        sum(1 for s in run.steps if s["is_error"]),
         len(cited_ids),
         agent_run.cost_usd,
     )
