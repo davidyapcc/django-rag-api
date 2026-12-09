@@ -5,7 +5,9 @@ the Document is still ready: the full-text gate of hybrid retrieval finds them."
 
 import hashlib
 import logging
+import traceback
 from dataclasses import dataclass
+from urllib.error import HTTPError
 
 from django.conf import settings
 from django.db import transaction
@@ -63,6 +65,24 @@ def check_upload_allowed(owner, size_bytes: int) -> None:
         )
 
 
+def _log_enqueue_failure(document_id: int, exc: Exception) -> None:
+    reply = b""
+    if isinstance(exc, HTTPError):
+        try:
+            reply = exc.read(500)
+        except Exception:  # a reply cut off mid-read must not replace the error being reported
+            reply = b"<unreadable>"
+    # Not logger.exception: an "invalid header" message quotes the queue token.
+    logger.error(
+        "ingestion enqueue failed document=%s error=%s reason=%s reply=%r\n%s",
+        document_id,
+        type(exc).__name__,
+        getattr(exc, "reason", ""),
+        reply,
+        "".join(traceback.format_tb(exc.__traceback__)),
+    )
+
+
 def ingest(owner, upload: Upload) -> Document:
     with stage("ingest", owner__id=owner.pk, document__size_bytes=len(upload.data)) as span:
         doc = _accept_upload(owner, upload)
@@ -70,6 +90,7 @@ def ingest(owner, upload: Upload) -> Document:
             result = ingest_document.enqueue(doc.pk)
         except Exception as exc:
             _mark_failed(doc, "ingestion queue unavailable")
+            _log_enqueue_failure(doc.pk, exc)
             raise ProviderError("ingestion queue unavailable") from exc
         if result.status == TaskResultStatus.FAILED:
             _mark_failed(doc, "embedding provider unavailable")
