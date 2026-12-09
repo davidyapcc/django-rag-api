@@ -172,7 +172,7 @@ class OpenAIProvider:
             except self._openai.APIStatusError as exc:
                 transient = exc.status_code in (408, 409, 429) or exc.status_code >= 500
                 # An exhausted quota is a 429 too, but no retry cures it.
-                transient = transient and getattr(exc, "code", None) != "insufficient_quota"
+                transient = transient and exc.code != "insufficient_quota"
                 # Never the message: it can echo the input.
                 logger.warning(
                     "openai embedding failed status=%s code=%s type=%s", exc.status_code, exc.code, exc.type
