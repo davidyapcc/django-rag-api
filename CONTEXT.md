@@ -36,6 +36,14 @@ _Avoid_: Conversation, thread, turn
 A Chunk the answer relied on. Only Chunks that were actually retrieved for that Query can be Citations.
 _Avoid_: Source, reference
 
+**Agent run**:
+One question answered by the research agent: the model chooses its own tool calls (searches, reads, arithmetic) over several Steps before giving a final answer with Citations. Like a Query it stands alone; its Citations can only be Chunks a tool showed the model.
+_Avoid_: Conversation, session, chat
+
+**Step**:
+One model call within an Agent run, with the tool calls it asked for.
+_Avoid_: Turn, iteration
+
 **Abstain**:
 To answer "I don't know" with no Citations because nothing retrieved was relevant.
 _Avoid_: Refuse, fail

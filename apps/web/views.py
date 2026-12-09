@@ -17,8 +17,9 @@ from apps.accounts.services import create_guest
 from apps.core import budget
 from apps.core.budget import BudgetExceededError
 from apps.documents.models import Document
-from apps.documents.samples import SUGGESTED_QUESTIONS, load_samples
+from apps.documents.samples import SUGGESTED_AGENT_QUESTIONS, SUGGESTED_QUESTIONS, load_samples
 from apps.documents.services import DuplicateDocumentError, IngestionError, Upload, ingest
+from apps.qa.agent import run_agent
 from apps.qa.models import Query
 from apps.qa.services import PredecessorNotFoundError, ask
 from rag.extraction import SUPPORTED_EXTENSIONS
@@ -77,6 +78,7 @@ def app(request: HttpRequest) -> HttpResponse:
             **_history_context(request),
             "ask_form": AskForm(),
             "suggested": SUGGESTED_QUESTIONS,
+            "suggested_agent": SUGGESTED_AGENT_QUESTIONS,
             "budget_spent": budget.spent_today(),
             "budget_limit": settings.DEMO_DAILY_BUDGET_USD,
         },
@@ -149,10 +151,19 @@ def ask_view(request: HttpRequest) -> HttpResponse:
     form = AskForm(request.POST)
     ctx: dict = {}
     status = 200
+    use_agent = form.is_valid() and form.cleaned_data["agent"]
     if not form.is_valid():
         ctx["error"] = "Type a question first."
-    elif not allowed(request, "ask"):
+    elif not allowed(request, "agent" if use_agent else "ask"):
         ctx["error"] = TOO_MANY
+    elif use_agent:
+        try:
+            ctx["run"] = run_agent(request.user, form.cleaned_data["question"])
+        except BudgetExceededError as exc:
+            ctx["error"] = str(exc)
+        except ProviderError:
+            ctx["error"] = "The language model is unavailable. Try again shortly."
+        return render(request, "web/partials/agent_answer.html", ctx)
     else:
         try:
             ctx["query"] = ask(

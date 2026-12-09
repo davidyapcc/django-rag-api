@@ -221,3 +221,46 @@ def test_cannot_see_or_poll_another_owners_pending_document(guest_client, user, 
     assert other_doc.status == Document.Status.PENDING
     assert b"secret-pending.txt" not in guest_client.get("/app/").content
     assert guest_client.get(f"/app/documents/{other_doc.pk}/").status_code == 404
+
+
+def test_agent_mode_answers_and_shows_its_steps(guest_client):
+    page = guest_client.get("/app/")
+    assert b'name="agent"' in page.content and b"Agent: " in page.content
+    guest_client.post("/app/documents/samples/")
+    resp = guest_client.post(
+        "/app/ask/",
+        {
+            "question": "What water temperature should I use for coffee? "
+            "And how long does bulk fermentation take?",
+            "agent": "on",
+        },
+    )
+    assert b"Agent mode" in resp.content
+    assert b"four to six hours" in resp.content and b"90 and 96" in resp.content
+    assert b"sourdough.md" in resp.content and b"coffee-brewing.md" in resp.content
+    assert b"2 model calls, 2 tool calls" in resp.content
+    assert b"search_documents" in resp.content
+
+
+def test_agent_mode_errors_are_friendly(guest_client, settings, monkeypatch):
+    from apps.qa import agent
+
+    def boom():
+        raise ProviderError("down")
+
+    monkeypatch.setattr(agent, "get_agent_model", boom)
+    assert b"unavailable" in guest_client.post("/app/ask/", {"question": "q", "agent": "on"}).content
+
+    settings.DEMO_DAILY_BUDGET_USD = 0.01
+    settings.AGENT_PROVIDER = "anthropic"  # paid, so the budget applies before the model is built
+    DailySpend.objects.create(day=timezone.now().date(), cost_usd=Decimal("1"))
+    assert b"daily budget" in guest_client.post("/app/ask/", {"question": "q", "agent": "on"}).content
+
+
+def test_agent_mode_has_its_own_rate_limit(guest_client, monkeypatch):
+    from rest_framework.throttling import ScopedRateThrottle
+
+    monkeypatch.setattr(ScopedRateThrottle, "THROTTLE_RATES", {"ask": "5/hour", "agent": "1/hour"})
+    guest_client.post("/app/ask/", {"question": "q", "agent": "on"})
+    assert b"bit fast" in guest_client.post("/app/ask/", {"question": "q", "agent": "on"}).content
+    assert b"bit fast" not in guest_client.post("/app/ask/", {"question": "q"}).content

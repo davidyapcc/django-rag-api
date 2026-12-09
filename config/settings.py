@@ -19,11 +19,24 @@ env = environ.Env(
     CHAT_INPUT_PRICE_PER_MTOK=(float, 0.10),
     CHAT_OUTPUT_PRICE_PER_MTOK=(float, 0.50),
     EMBEDDING_PRICE_PER_MTOK=(float, 0.02),
+    # The research agent's tool-calling model: "fake", "anthropic" or "openai" (OPENAI_CHAT_MODEL).
+    AGENT_PROVIDER=(str, "fake"),
+    ANTHROPIC_API_KEY=(str, ""),
+    ANTHROPIC_MODEL=(str, "claude-haiku-5-5"),
+    ANTHROPIC_EFFORT=(str, "medium"),
+    # Claude Haiku 5.5 for prompts up to 100k tokens (it costs more beyond that; agent prompts stay
+    # far below). Change these with ANTHROPIC_MODEL.
+    ANTHROPIC_INPUT_PRICE_PER_MTOK=(float, 0.10),
+    ANTHROPIC_OUTPUT_PRICE_PER_MTOK=(float, 0.50),
+    AGENT_MAX_STEPS=(int, 6),
+    AGENT_MAX_TOOL_CALLS=(int, 12),
+    AGENT_MAX_OUTPUT_TOKENS=(int, 16000),
     MAX_UPLOAD_BYTES=(int, 2 * 1024 * 1024),
     RAG_TOP_K=(int, 5),
     RAG_MAX_DISTANCE=(float, 0.75),
     RAG_MIN_TEXT_COVERAGE=(float, 0.6),
     THROTTLE_ASK=(str, "30/hour"),
+    THROTTLE_AGENT=(str, "10/hour"),
     THROTTLE_UPLOAD=(str, "20/day"),
     THROTTLE_GUEST=(str, "20/hour"),
     DEMO_DAILY_BUDGET_USD=(float, 0.50),
@@ -130,6 +143,7 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.ScopedRateThrottle"],
     "DEFAULT_THROTTLE_RATES": {
         "ask": env("THROTTLE_ASK"),
+        "agent": env("THROTTLE_AGENT"),
         "upload": env("THROTTLE_UPLOAD"),
         "register": "10/hour",
         "guest": env("THROTTLE_GUEST"),
@@ -157,6 +171,16 @@ OPENAI_EMBEDDING_MODEL = env("OPENAI_EMBEDDING_MODEL")
 CHAT_INPUT_PRICE_PER_MTOK = env("CHAT_INPUT_PRICE_PER_MTOK")
 CHAT_OUTPUT_PRICE_PER_MTOK = env("CHAT_OUTPUT_PRICE_PER_MTOK")
 EMBEDDING_PRICE_PER_MTOK = env("EMBEDDING_PRICE_PER_MTOK")
+# Research agent (ADR 0007). Embeddings for its searches still come from LLM_PROVIDER.
+AGENT_PROVIDER = env("AGENT_PROVIDER")
+ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY")
+ANTHROPIC_MODEL = env("ANTHROPIC_MODEL")
+ANTHROPIC_EFFORT = env("ANTHROPIC_EFFORT")
+ANTHROPIC_INPUT_PRICE_PER_MTOK = env("ANTHROPIC_INPUT_PRICE_PER_MTOK")
+ANTHROPIC_OUTPUT_PRICE_PER_MTOK = env("ANTHROPIC_OUTPUT_PRICE_PER_MTOK")
+AGENT_MAX_STEPS = env("AGENT_MAX_STEPS")  # model calls per Agent run
+AGENT_MAX_TOOL_CALLS = env("AGENT_MAX_TOOL_CALLS")
+AGENT_MAX_OUTPUT_TOKENS = env("AGENT_MAX_OUTPUT_TOKENS")  # per model call, thinking included
 MAX_UPLOAD_BYTES = env("MAX_UPLOAD_BYTES")
 RAG_TOP_K = env("RAG_TOP_K")
 RAG_MAX_DISTANCE = env("RAG_MAX_DISTANCE")

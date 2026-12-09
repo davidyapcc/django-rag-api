@@ -17,6 +17,14 @@ services:
         value: openai
       - key: OPENAI_API_KEY
         sync: false
+      - key: AGENT_PROVIDER
+        value: anthropic
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ANTHROPIC_MODEL
+        value: claude-haiku-5-5
+      - key: THROTTLE_AGENT
+        value: 10/hour
       - key: WEB_CONCURRENCY
         value: "2"
       - key: THROTTLE_ASK

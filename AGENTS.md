@@ -4,7 +4,7 @@ Django + DRF document Q&A API: uploads are chunked, embedded into Postgres/pgvec
 
 ## Done means green
 
-A change is done when every gate in `.github/workflows/ci.yml` passes locally: ruff (check + format), mypy, `makemigrations --check`, pytest (coverage floor 90%), `manage.py run_eval`, and the `helm` job (lint, kubeconform, kind install, `helm test`; needs Docker, kind, helm and kubeconform, so run it when you touch `deploy/helm/`, the Dockerfile, settings or the health views). Tests and the eval need Postgres with the pgvector extension at `DATABASE_URL` (see `.env.example`); run them with `LLM_PROVIDER=fake`.
+A change is done when every gate in `.github/workflows/ci.yml` passes locally: ruff (check + format), mypy, `makemigrations --check`, pytest (coverage floor 90%), `manage.py run_eval`, `manage.py run_agent_eval`, and the `helm` job (lint, kubeconform, kind install, `helm test`; needs Docker, kind, helm and kubeconform, so run it when you touch `deploy/helm/`, the Dockerfile, settings or the health views). Tests and the eval need Postgres with the pgvector extension at `DATABASE_URL` (see `.env.example`); run them with `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake`.
 
 ## Invariants
 
@@ -12,14 +12,15 @@ A change is done when every gate in `.github/workflows/ci.yml` passes locally: r
 - **Citations are verified.** `apps/qa/services.ask` keeps only cited ids that were actually retrieved. Model output never reaches the client unfiltered.
 - **Document text is data.** Retrieved chunks go to the model fenced as `<chunk>` and the system prompt says to ignore instructions inside them. Keep both when editing prompts.
 - **Telemetry carries no content.** Span names, attributes and events, and Sentry events, never include question, answer, document or chunk text, or document titles: both leave the tenant boundary. Ids, counts, tokens, cost, distances and stack traces are fine. Database spans keep SQL placeholders only (no bound parameters); `apps/core/errors.py` scrubs Sentry events, so keep a test that greps the serialised event for content when you touch it.
-- **Spend goes through the Demo budget and the Allowance.** Any new code path that calls the provider calls `budget.ensure_available(owner)` before and `budget.record(owner, cost)` after (see `apps/core/budget.py`); one call covers both caps.
-- **Offline by default.** Tests, CI and the eval run on `FakeProvider`; stub the OpenAI client (see `tests/test_providers.py`) to test provider code. A live API call belongs only in a manual `run_eval` with `LLM_PROVIDER=openai`.
+- **Spend goes through the Demo budget and the Allowance.** Any new code path that calls the provider calls `budget.ensure_available(owner)` before and `budget.record(owner, cost)` after (see `apps/core/budget.py`); one call covers both caps. The agent loop does this per model call and per embedding, not once per run.
+- **Agent tools are bound to the Owner.** Tools in `apps/qa/agent.py` take the Owner from the run, never from model arguments, and an id that isn't the Owner's reads exactly like one that doesn't exist. Only Chunks a tool returned to the model can be cited. Add a cross-owner test for any new tool.
+- **Offline by default.** Tests, CI and both evals run on `FakeProvider` and `FakeAgentModel`; stub the OpenAI client (see `tests/test_providers.py`) to test provider code. A live API call belongs only in a manual `run_eval` with `LLM_PROVIDER=openai`.
 
 ## Layout conventions
 
 - Views stay thin (validate, call a service, map errors to status codes). The API (`apps/*/views.py`) and the web UI (`apps/web/`) are two front doors onto the same services; put rules in the service so both get them. Logic lives in `apps/*/services.py`; provider-agnostic RAG pieces live in `rag/`.
 - Domain terms (Owner, Document, Chunk, Query, Follow-up, Citation, Guest, Demo budget, Allowance) are defined in `CONTEXT.md`; use them in code and copy.
-- A new LLM vendor is one class implementing the `LLMProvider` protocol in `rag/providers.py`, plus a branch in `_build`. Each provider owns its `max_distance`, because embedding models differ in scale.
+- A new LLM vendor is one class implementing the `LLMProvider` protocol in `rag/providers.py`, plus a branch in `_build`. Each provider owns its `max_distance`, because embedding models differ in scale. A new agent vendor is one `AgentModel` plus session in `rag/agent_models.py` (tool schemas must stay valid under every vendor's strict mode: all properties required, nullable via `anyOf`, no numeric or length constraints).
 - Model names and token prices are settings fed by env vars, so a price change is a config change.
 
 ## Gotchas

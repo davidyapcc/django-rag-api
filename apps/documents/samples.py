@@ -14,6 +14,12 @@ SUGGESTED_QUESTIONS = [
     "What is the capital city of Australia?",
 ]
 
+# Multi-part questions that show off agent mode: each part needs its own search.
+SUGGESTED_AGENT_QUESTIONS = [
+    "What water temperature should I use for coffee? And how long does bulk fermentation take?",
+    "Using the starting coffee-to-water ratio, how many grams of water do I need for 30 grams of coffee?",
+]
+
 
 def load_samples(owner) -> list[Document]:
     """Ingest every sample the owner doesn't already have. Returns the newly added ones."""

@@ -1,0 +1,11 @@
+[
+  {"question": "What water temperature should I use for coffee? And how long does bulk fermentation take?", "documents": ["coffee-brewing.md", "sourdough.md"], "expect": ["90", "96", "four to six hours"]},
+  {"question": "Which Wi-Fi band reaches further through walls, and which encryption should I use on the router?", "documents": ["home-network.md"], "expect": ["2.4", "WPA3"]},
+  {"question": "What grind does a French press need? And how many minutes does a French press steep before plunging?", "documents": ["coffee-brewing.md"], "expect": ["coarse", "four minutes"]},
+  {"question": "How often should I feed a sourdough starter kept at room temperature, and how long should the loaf cool before slicing?", "documents": ["sourdough.md"], "expect": ["once a day", "one hour"]},
+  {"question": "When the internet drops, which should I restart first, the modem or the router?", "documents": ["home-network.md"], "expect": ["modem"]},
+  {"question": "Websites fail to load but a ping to an IP address works. What is the likely cause? And how many minutes should a pour-over take to finish?", "documents": ["home-network.md", "coffee-brewing.md"], "expect": ["DNS", "three minutes"]},
+  {"question": "Using the starting coffee-to-water ratio, how many grams of water do I need for 30 grams of coffee?", "documents": ["coffee-brewing.md"], "expect": ["480"], "tools": ["calculate"]},
+  {"question": "What is the capital city of Australia?", "documents": [], "expect": []},
+  {"question": "What was the hottest temperature ever recorded on the surface of Venus?", "documents": [], "expect": []}
+]

@@ -30,8 +30,8 @@ def allowance_for(owner) -> Decimal:
 
 
 def _paid() -> bool:
-    # The offline provider costs nothing, so there is nothing to cap.
-    return get_provider().name != "fake"
+    # The offline providers cost nothing, so there is nothing to cap.
+    return get_provider().name != "fake" or settings.AGENT_PROVIDER != "fake"
 
 
 def spent_today() -> Decimal:

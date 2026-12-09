@@ -1,0 +1,31 @@
+{% if error %}
+  <p class="flash flash-error" role="alert">{{ error }}</p>
+{% elif run %}
+  <p class="muted"><small>Agent mode · {{ run.get_status_display }}</small></p>
+  <blockquote>{{ run.answer }}</blockquote>
+  {% with citations=run.cited_chunks.all %}
+    {% if citations %}
+      <p><strong>Sources</strong></p>
+      {% for c in citations %}
+        <details>
+          <summary>{{ c.document.title }} · chunk {{ c.index }}</summary>
+          <pre class="chunk">{{ c.text }}</pre>
+        </details>
+      {% endfor %}
+    {% else %}
+      <p class="muted">No sources: nothing it found in your documents answered this, so it didn't guess.</p>
+    {% endif %}
+  {% endwith %}
+  <details class="agent-steps">
+    <summary>How it got there: {{ run.model_calls }} model call{{ run.model_calls|pluralize }}, {{ run.tool_call_count }} tool call{{ run.tool_call_count|pluralize }}</summary>
+    <ol>
+      {% for s in run.steps %}
+        <li><code>{{ s.tool }}</code>{% for k, v in s.arguments.items %}{% if v is not None %} <small class="muted">{{ k }}={{ v }}</small>{% endif %}{% endfor %}
+          · {% if s.is_error %}<span class="flash-error">error</span>{% else %}{{ s.result_count }} result{{ s.result_count|pluralize }}{% endif %}</li>
+      {% empty %}
+        <li class="muted">No tools used.</li>
+      {% endfor %}
+    </ol>
+  </details>
+  <small class="muted meta">{{ run.model }} · {{ run.input_tokens }} in / {{ run.output_tokens }} out tokens · ${{ run.cost_usd|floatformat:6 }} · {{ run.latency_ms }} ms</small>
+{% endif %}
