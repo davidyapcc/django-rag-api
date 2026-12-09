@@ -224,3 +224,23 @@ def test_failed_publish_logs_the_queue_reply_but_no_secret_or_title(
     assert "ValueError" in caplog.text
     assert "tok-secret" not in caplog.text
     assert coffee_file.name not in caplog.text
+
+
+def test_failed_publish_is_still_reported_when_the_queue_reply_cannot_be_read(
+    auth_api, coffee_file, settings, monkeypatch, caplog
+):
+    from apps.documents import qstash
+
+    class Dropped(io.BytesIO):
+        def read(self, *args):
+            raise ConnectionResetError("connection dropped mid-reply")
+
+    def cut_off_post(url: str, headers: dict[str, str], body: bytes) -> dict:
+        raise HTTPError(url, 502, "Bad Gateway", Message(), Dropped())
+
+    settings.TASKS = {"default": {"BACKEND": "apps.documents.qstash.QStashBackend"}}
+    settings.QSTASH_TOKEN = "tok-secret"
+    monkeypatch.setattr(qstash, "_post", cut_off_post)
+    resp = auth_api.post("/api/v1/documents/", {"file": coffee_file}, format="multipart")
+    assert resp.status_code == 502  # the friendly error, not a 500 from the logging itself
+    assert "ingestion enqueue failed" in caplog.text and "Bad Gateway" in caplog.text

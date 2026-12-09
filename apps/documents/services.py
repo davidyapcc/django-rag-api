@@ -66,13 +66,19 @@ def check_upload_allowed(owner, size_bytes: int) -> None:
 
 
 def _log_enqueue_failure(document_id: int, exc: Exception) -> None:
+    reply = b""
+    if isinstance(exc, HTTPError):
+        try:
+            reply = exc.read(500)
+        except Exception:  # a reply cut off mid-read must not replace the error being reported
+            reply = b"<unreadable>"
     # Not logger.exception: an "invalid header" message quotes the queue token.
     logger.error(
         "ingestion enqueue failed document=%s error=%s reason=%s reply=%r\n%s",
         document_id,
         type(exc).__name__,
         getattr(exc, "reason", ""),
-        exc.read(500) if isinstance(exc, HTTPError) else b"",
+        reply,
         "".join(traceback.format_tb(exc.__traceback__)),
     )
 
