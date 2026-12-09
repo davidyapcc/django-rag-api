@@ -20,3 +20,5 @@ form.inline { margin: 0; }
 .meta { display: block; margin-top: 1rem; }
 .hero button { width: auto; padding-inline: 2rem; }
 nav a, nav button { white-space: nowrap; }
+.agent-toggle { font-size: 0.85rem; margin-top: 0.25rem; }
+.agent-steps ol { font-size: 0.85rem; margin-bottom: 0.5rem; }

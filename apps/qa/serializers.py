@@ -2,7 +2,7 @@ from rest_framework import serializers
 
 from apps.documents.models import Chunk
 
-from .models import Query
+from .models import AgentRun, Query
 
 
 class AskSerializer(serializers.Serializer):
@@ -53,7 +53,48 @@ class QuerySerializer(serializers.ModelSerializer):
 
 class UsageSummarySerializer(serializers.Serializer):
     queries = serializers.IntegerField()
+    agent_runs = serializers.IntegerField()
     input_tokens = serializers.IntegerField()
     output_tokens = serializers.IntegerField()
     embedding_tokens = serializers.IntegerField()
     cost_usd = serializers.DecimalField(max_digits=14, decimal_places=8)
+
+
+class AgentRunRequestSerializer(serializers.Serializer):
+    question = serializers.CharField(max_length=2000)
+    document_ids = serializers.ListField(child=serializers.IntegerField(), required=False, max_length=50)
+
+
+class AgentStepSerializer(serializers.Serializer):
+    step = serializers.IntegerField(help_text="The model call that asked for this tool call.")
+    tool = serializers.CharField()
+    arguments = serializers.DictField()
+    is_error = serializers.BooleanField()
+    result_count = serializers.IntegerField()
+    latency_ms = serializers.IntegerField()
+
+
+class AgentRunSerializer(serializers.ModelSerializer):
+    citations = CitationSerializer(source="cited_chunks", many=True, read_only=True)
+    steps = AgentStepSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = AgentRun
+        fields = [
+            "id",
+            "question",
+            "answer",
+            "status",
+            "citations",
+            "steps",
+            "provider",
+            "model",
+            "model_calls",
+            "input_tokens",
+            "output_tokens",
+            "embedding_tokens",
+            "cost_usd",
+            "latency_ms",
+            "created_at",
+        ]
+        read_only_fields = fields

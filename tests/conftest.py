@@ -4,7 +4,7 @@ from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APIClient
 
-from rag import providers
+from rag import agent_models, providers
 
 _span_exporter = None
 
@@ -12,6 +12,7 @@ _span_exporter = None
 @pytest.fixture(autouse=True)
 def _fake_provider(settings):
     settings.LLM_PROVIDER = "fake"
+    settings.AGENT_PROVIDER = "fake"
     settings.TASKS = {"default": {"BACKEND": "django.tasks.backends.immediate.ImmediateBackend"}}
     settings.SECURE_SSL_REDIRECT = False
     # The manifest storage needs collectstatic; tests render templates without it.
@@ -20,9 +21,11 @@ def _fake_provider(settings):
         "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
     }
     providers._build.cache_clear()
+    agent_models._build.cache_clear()
     cache.clear()  # throttling state
     yield
     providers._build.cache_clear()
+    agent_models._build.cache_clear()
 
 
 @pytest.fixture

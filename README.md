@@ -2,7 +2,7 @@
 
 A small, production-shaped **document Q&A API**. Upload documents, then ask questions and get answers grounded in those documents, with citations back to the exact chunks used.
 
-Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github.com/pgvector/pgvector), the OpenAI API and an HTMX web UI.
+Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github.com/pgvector/pgvector), the OpenAI and Claude APIs and an HTMX web UI.
 
 **Live demo:** [django-rag-api.onrender.com](https://django-rag-api.onrender.com/) (click "Try it as a guest"; free hosting, so the first load after an idle spell takes about 30 seconds).
 
@@ -16,13 +16,14 @@ Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github
 - **Ingestion:** upload `.txt`, `.md` or `.pdf`, then the API extracts text, stores the Document as `pending`, and enqueues an ingestion task (via Upstash QStash in production, `ImmediateBackend` locally and in tests). The task splits the text into overlapping chunks, embeds them and stores the vectors in Postgres (HNSW index, cosine distance) alongside a generated full-text column (GIN index), flipping the Document to `ready` in one transaction. Duplicate uploads are detected by SHA-256.
 - **Ask:** **hybrid retrieval** for that user only: a chunk is a candidate if it is near the question's embedding **or** contains most of the question's terms (so exact names, codes and ids that embeddings miss still match), and reciprocal rank fusion orders the candidates. The LLM then answers using **structured output** (`answer` + `cited_chunk_ids`). Citations are checked against the retrieved set, so a hallucinated id never reaches the client.
 - **Follow-ups:** a question can name one of the Owner's earlier Queries as its predecessor ("and the notice period?"). One extra model call rewrites it into a standalone question from the last 3 Queries in the chain (questions and answers, fenced as data), then retrieval and answering run unchanged on that question. Earlier answers never reach the answering model, so every answer still rests only on Chunks retrieved for it. The rewrite's tokens and cost count toward the Query, the Demo budget and the Allowance. See [ADR 0005](docs/adr/0005-follow-ups-rewrite-the-question.md).
-- **Cost and usage logging:** every query records input/output/embedding tokens, USD cost and latency. `GET /queries/usage/` totals them.
-- **Tracing (optional):** OpenTelemetry spans for each request, each pipeline stage (extract, chunk, embed, store; rewrite for a Follow-up, embed, retrieve, answer), every database query, and every OpenAI call (named and attributed per the GenAI semantic conventions: model, tokens, finish reason). Spans carry tokens, cost and distances, SQL with placeholders only, and never question, answer or document text, or titles. Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- **Research agent:** for multi-part questions, `POST /api/v1/agent/runs/` hands the model tools instead of one retrieval: `search_documents` (the same hybrid search), `read_chunks`, `list_documents`, `calculate` and `final_answer`. The model plans its own searches across several steps (Claude Haiku 5.5 by default, or the offline fake). The loop is hand-written so the service's rules hold inside it: tools are bound to the Owner, every model call and embedding goes through the Demo budget and Allowance, only Chunks a tool showed the model can be cited, and runs stop at 6 model calls, 12 tool calls or 30 seconds. Each Agent run records its tool calls, Citations, tokens and cost. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
+- **Cost and usage logging:** every Query and Agent run records input/output/embedding tokens, USD cost and latency. `GET /queries/usage/` totals both.
+- **Tracing (optional):** OpenTelemetry spans for each request, each pipeline stage (extract, chunk, embed, store; rewrite for a Follow-up, embed, retrieve, answer), each Agent run (`invoke_agent`, one `agent.step` per model call, one `execute_tool` per tool call), every database query, and every OpenAI and Claude call (named and attributed per the GenAI semantic conventions: model, tokens, finish reason). Spans carry tokens, cost and distances, SQL with placeholders only, and never question, answer or document text, or titles. Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 - **Error tracking (optional):** Sentry captures unhandled errors and logged exceptions with stack traces, tagged with the OpenTelemetry trace id so an error links to its trace. Events are scrubbed to the same rule as spans: exception messages, log arguments, request bodies, query strings and local variables never leave the service. Off unless `SENTRY_DSN` is set.
 - **Guardrails:** relevance cut-offs on both retrieval gates mean the model is never called when nothing relevant is retrieved. Retrieved text is fenced and treated as data, not instructions (prompt-injection hygiene). There are per-user rate limits on `/ask` and uploads, and an upload size cap.
 - **Web demo:** a server-rendered UI (Django templates + HTMX) with one-click **Guest** accounts that expire after 24 hours, **Sample documents** with suggested questions, and answers that expand to show the cited chunks and what the question cost.
 - **Demo budget and Allowance:** a global cap on LLM spend per UTC day (`DEMO_DAILY_BUDGET_USD`, default USD 0.50), and each Owner's daily share of it (`ALLOWANCE_DAILY_USD`, default USD 0.10; `GUEST_ALLOWANCE_DAILY_USD`, USD 0.05 for Guests), so one person can't use up the demo for everyone. Once either is reached, new questions and uploads are declined until the next UTC day, through both the UI and the API.
-- **Offline mode:** `LLM_PROVIDER=fake` swaps in a deterministic local provider, so tests, CI and the eval need no API key.
+- **Offline mode:** `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake` swap in deterministic local providers, so tests, CI and both evals need no API key.
 
 ## Architecture
 
@@ -39,6 +40,10 @@ flowchart LR
     QA -->|vector OR full-text, RRF, owner-scoped| DB
     QA -->|structured answer + citations| P
     QA --> LOG[(Query log<br/>tokens, cost, latency)]
+    API --> AG[Agent loop]
+    AG -->|tool calls| M[(Agent model<br/>Claude or Fake)]
+    AG -->|search_documents, read_chunks: owner-scoped| DB
+    AG --> RUNS[(Agent runs<br/>steps, citations, cost)]
 ```
 
 | Layer | Where |
@@ -47,16 +52,18 @@ flowchart LR
 | Web UI (session auth, same services as the API) | `apps/web/` |
 | Guests, the Demo budget and Allowances | `apps/accounts/services.py`, `apps/core/budget.py` |
 | Business logic (ingest, retrieve, answer) | `apps/documents/services.py`, `apps/qa/services.py` |
+| Research agent: tools, loop, guards | `apps/qa/agent.py` |
+| Agent models: Claude and Fake tool-calling adapters | `rag/agent_models.py` |
 | Push-queue task backend & QStash signature checks | `apps/documents/qstash.py` |
 | Provider interface + OpenAI and Fake implementations | `rag/providers.py` |
 | Chunking, extraction, pricing, pipeline spans | `rag/` |
 | Tracing setup (off unless an OTLP endpoint is set) | `apps/core/tracing.py` |
 | Error tracking setup and scrubbing (off unless `SENTRY_DSN` is set) | `apps/core/errors.py` |
-| Golden-question eval | `evals/` |
+| Golden-question evals (single-shot and agent) | `evals/` |
 
 ## Web UI
 
-`/` is the landing page. "Try it as a guest" creates a throwaway account and opens `/app/`, which has three panels: **Documents** (load samples, upload, delete), **Ask** (answer, expandable citations, tokens, cost and latency, and "Ask a follow-up", which shows the standalone question it searched for) and **History** (recent questions and total cost).
+`/` is the landing page. "Try it as a guest" creates a throwaway account and opens `/app/`, which has three panels: **Documents** (load samples, upload, delete), **Ask** (answer, expandable citations, tokens, cost and latency, and "Ask a follow-up", which shows the standalone question it searched for; switch on **Agent mode** to have the research agent answer, with each tool call it made listed under the answer) and **History** (recent questions, Agent runs included, and total cost).
 
 The pages use Django session login and call the same service functions as the API, so tenant isolation, citation checks, rate limits, the Demo budget and Allowances apply to both. Guests get smaller limits (5 documents, 500 KB per upload). Expired Guests are deleted whenever a new Guest is created, since the free host has no scheduler; `manage.py purge_guests` does the same on demand. The domain vocabulary lives in [`CONTEXT.md`](CONTEXT.md).
 
@@ -75,7 +82,9 @@ Interactive docs are at `/api/docs/` (OpenAPI 3 via drf-spectacular).
 | GET | `/api/v1/documents/{id}/chunks/` | Inspect how a document was chunked |
 | POST | `/api/v1/ask/` | `{"question": "...", "document_ids": [..], "top_k": 5, "predecessor": 12}` (`predecessor` optional: makes it a Follow-up, 404 if it isn't your Query; `409` if `document_ids` includes a non-ready Document) |
 | GET | `/api/v1/queries/` | Query history with citations and cost |
-| GET | `/api/v1/queries/usage/` | Token and cost totals |
+| GET | `/api/v1/queries/usage/` | Token and cost totals (Queries and Agent runs) |
+| POST | `/api/v1/agent/runs/` | `{"question": "...", "document_ids": [..]}`: the research agent answers (`201` with `status`, `answer`, `citations`, `steps`, tokens, cost; `429` when the budget is spent, `502` if the model fails) |
+| GET | `/api/v1/agent/runs/`, `/api/v1/agent/runs/{id}/` | Your Agent runs |
 | GET | `/api/v1/health/` | Liveness + DB check |
 
 Example:
@@ -129,6 +138,7 @@ uv run ruff check . && uv run ruff format --check .   # lint + format
 uv run mypy .                                         # types (django-stubs, drf-stubs)
 uv run pytest --cov                                   # tests, fails under 90% coverage
 uv run python manage.py run_eval --verbose-cases      # golden-question eval
+uv run python manage.py run_agent_eval --verbose-cases  # agent eval
 ```
 
 CI (GitHub Actions) runs all of these against a real pgvector Postgres service, checks for missing migrations, builds the Docker image and deploys it with the Helm chart on a throwaway [kind](https://kind.sigs.k8s.io) cluster (see below).
@@ -146,11 +156,28 @@ CI (GitHub Actions) runs all of these against a real pgvector Postgres service, 
 
 CI runs it with the offline provider, so a change to chunking, retrieval or the relevance cut-off that hurts quality fails the build. Run it with `LLM_PROVIDER=openai` to measure the real model and tune `RAG_MAX_DISTANCE`. Each run reports its own cost.
 
+### The agent eval
+
+`evals/agent_golden.json` holds multi-part questions over the same corpus (two facts from two documents, a calculation, unanswerable questions). `run_agent_eval` runs the agent on each and scores the answer and the agent's behaviour:
+
+| Metric | Meaning | Gate |
+| --- | --- | --- |
+| `answer_keyword_rate` | answer contains every expected fact | ≥ 0.75 |
+| `source_recall` | the agent's tools surfaced every needed document | ≥ 0.90 |
+| `citation_precision` | cited chunks come from the right documents | ≥ 0.90 |
+| `citation_recall` | every needed document is cited | ≥ 0.75 |
+| `abstain_rate` | unanswerable questions get no citations | 1.00 |
+| `completion_rate` | runs end with `final_answer`, not the step limit | 1.00 |
+| `tool_error_rate` | tool calls with bad arguments, unknown tools or ids | ≤ 0.10 |
+| `expected_tool_rate` | runs that used the tool a case needs (e.g. `calculate`) | reported |
+
+It also reports mean model and tool calls per run, p95 latency and cost. CI runs it on the fake agent, which checks the loop, tools and scoring end to end; the fake can't do arithmetic, so it misses the calculation case by design. To measure Claude, run `AGENT_PROVIDER=anthropic ANTHROPIC_API_KEY=... uv run python manage.py run_agent_eval --verbose-cases` (with `LLM_PROVIDER=openai` for real embeddings, or `fake` to need only the Claude key); on Haiku 5.5 a full run costs a cent or two.
+
 ## Deploy (free tier: Render + Neon)
 
 1. Create a free [Neon](https://neon.tech) Postgres project and copy its connection string (keep `?sslmode=require`). The first migration runs `CREATE EXTENSION vector`.
 2. In OpenAI, create an API key and set a monthly usage limit.
-3. On [Render](https://render.com): **New > Blueprint**, select this repo. `render.yaml` defines a free Docker web service. Fill in `DATABASE_URL` and `OPENAI_API_KEY` when prompted. The Demo budget defaults to USD 0.50 a day and each Owner's Allowance to USD 0.10 (USD 0.05 for Guests); change `DEMO_DAILY_BUDGET_USD`, `ALLOWANCE_DAILY_USD` and `GUEST_ALLOWANCE_DAILY_USD` to adjust them.
+3. On [Render](https://render.com): **New > Blueprint**, select this repo. `render.yaml` defines a free Docker web service. Fill in `DATABASE_URL`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (for the research agent; set a monthly spend limit in the Claude Console too) when prompted. The Demo budget defaults to USD 0.50 a day and each Owner's Allowance to USD 0.10 (USD 0.05 for Guests); change `DEMO_DAILY_BUDGET_USD`, `ALLOWANCE_DAILY_USD` and `GUEST_ALLOWANCE_DAILY_USD` to adjust them.
 4. Create a free [Upstash QStash](https://upstash.com) project and set `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` in Render (`render.yaml` sets `TASK_BACKEND=qstash`).
 5. Migrations run on container start. Health check: `/api/v1/health/` (readiness, checks the database); `/api/v1/health/live/` is liveness only.
 6. Optional tracing: set `OTEL_EXPORTER_OTLP_ENDPOINT` (and `OTEL_EXPORTER_OTLP_HEADERS` for the backend's API key) to any OTLP/HTTP backend, such as Grafana Cloud or Honeycomb. `OTEL_SERVICE_NAME` defaults to `django-rag-api`. With no endpoint, tracing does nothing.
@@ -189,6 +216,7 @@ CI runs this on every PR: `helm lint`, kubeconform against the Kubernetes schema
 - **Hybrid search with two gates, not one fused cut-off.** Each gate has its own relevance floor (vector distance, share of the question's terms) and fusion only orders what passed, so the model is still never called for an off-topic question. The full-text floor is a share of terms rather than `ts_rank_cd` because Postgres ranks have no IDF. See [ADR 0004](docs/adr/0004-hybrid-search-two-gates-and-a-coverage-floor.md).
 - **`owner` denormalised onto `Chunk`.** Retrieval filters by owner without a join, and tenant isolation is enforced in the one query that matters. A composite foreign key to `Document(id, owner)` stops the copy from drifting from its document's owner.
 - **Async ingestion through a push queue (QStash) with a 2 MB size cap.** Uploads validate and extract text inside the request, store the Document as `pending`, and enqueue chunking and embedding via Django's tasks framework. Production uses Upstash QStash so callbacks run over signed HTTP on the existing free web service with retries and no worker or broker; tests, CI, the eval and local dev use `ImmediateBackend` offline. Each callback is still one HTTP request, so the 2 MB upload cap stays. See [ADR 0006](docs/adr/0006-async-ingestion-through-a-push-queue.md).
+- **A hand-written agent loop, not a framework.** The service's guarantees (Owner-bound tools, budget checks on every call, citations limited to what a tool returned, step limits, content-free spans) live in the loop, where a framework would hide them behind callbacks. Vendor adapters keep each model's transcript in its own shape. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
 - **Provider interface.** OpenAI and the fake provider implement the same three methods (`embed`, `answer`, `rewrite`). Swapping to another vendor is one class plus one setting. Each provider owns its relevance cut-off because embedding models differ in scale.
 - **Structured output plus server-side citation validation.** JSON-schema output removes brittle parsing, and filtering cited ids against what was actually retrieved means the API never returns a citation it can't back up.
 - **Spend tracked per day, in ledgers.** The Demo budget reads a `DailySpend` ledger and each Owner's Allowance an `OwnerDailySpend` ledger, rather than summing Queries and Documents, so deleting a Guest or a Document never hands budget back.

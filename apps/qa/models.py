@@ -31,3 +31,44 @@ class Query(models.Model):
 
     def __str__(self) -> str:
         return self.question[:60]
+
+
+class AgentRun(models.Model):
+    """One agent answer: the question, the tool calls the model made to research it, the answer,
+    its Citations and what it all cost. Like a Query it stands alone; unlike a Query the model
+    chooses its own searches, over several Steps."""
+
+    class Status(models.TextChoices):
+        ANSWERED = "answered"  # the model called final_answer (an Abstention included)
+        STEP_LIMIT = "step_limit"  # AGENT_MAX_STEPS, _TOOL_CALLS or _SECONDS ran out first
+        BUDGET = "budget"  # the Demo budget or the Allowance ran out mid-run
+        FAILED = "failed"  # the provider failed mid-run; the spend so far is still recorded
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="agent_runs")
+    question = models.TextField()
+    answer = models.TextField(blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices)
+    cited_chunks = models.ManyToManyField("documents.Chunk", blank=True, related_name="+")
+    # Every Chunk a tool showed the model; only these can be cited.
+    seen_chunk_ids = models.JSONField(default=list)
+    # One entry per tool call: {"step", "tool", "arguments", "is_error", "result_count", "latency_ms"}.
+    steps = models.JSONField(default=list)
+    provider = models.CharField(max_length=32)
+    model = models.CharField(max_length=100)
+    model_calls = models.PositiveIntegerField(default=0)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    embedding_tokens = models.PositiveIntegerField(default=0)
+    cost_usd = models.DecimalField(max_digits=12, decimal_places=8, default=0)
+    latency_ms = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return self.question[:60]
+
+    @property
+    def tool_call_count(self) -> int:
+        return len(self.steps)

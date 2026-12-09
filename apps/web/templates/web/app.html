@@ -16,10 +16,17 @@
           {{ ask_form.question }}
           <button type="submit">Ask</button>
         </fieldset>
+        <label class="agent-toggle">
+          <input type="checkbox" name="agent" role="switch">
+          Agent mode: the model plans its own searches, for multi-part questions
+        </label>
       </form>
       <p class="suggested">Try:
         {% for q in suggested %}
           <button type="button" class="chip secondary outline" hx-post="{% url 'web:ask' %}" hx-vals='{"question": "{{ q|escapejs }}"}' hx-target="#answer" hx-indicator="#asking">{{ q }}</button>
+        {% endfor %}
+        {% for q in suggested_agent %}
+          <button type="button" class="chip outline" title="Runs in agent mode" hx-post="{% url 'web:ask' %}" hx-vals='{"question": "{{ q|escapejs }}", "agent": "on"}' hx-target="#answer" hx-indicator="#asking">Agent: {{ q }}</button>
         {% endfor %}
       </p>
       <p id="asking" class="htmx-indicator" aria-busy="true">Thinking…</p>
