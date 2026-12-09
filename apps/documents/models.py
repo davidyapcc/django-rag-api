@@ -42,7 +42,9 @@ class Chunk(models.Model):
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
     index = models.PositiveIntegerField()
     text = models.TextField()
-    embedding = VectorField(dimensions=settings.EMBEDDING_DIM)
+    # Null when the Document was ingested while embeddings were unavailable: such a Chunk is
+    # found by the full-text gate only.
+    embedding = VectorField(dimensions=settings.EMBEDDING_DIM, null=True)
     # Full-text side of hybrid retrieval (ADR 0004). Generated, so existing Chunks get it from
     # the migration with no re-embedding.
     search = models.GeneratedField(

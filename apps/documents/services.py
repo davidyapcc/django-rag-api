@@ -1,4 +1,7 @@
-"""Document ingestion: accept upload (extract text) -> enqueue task (chunk -> embed -> store)."""
+"""Document ingestion: accept upload (extract text) -> enqueue task (chunk -> embed -> store).
+
+If embedding fails for good (exhausted quota, bad key), the Chunks are stored without vectors and
+the Document is still ready: the full-text gate of hybrid retrieval finds them."""
 
 import hashlib
 import logging
@@ -140,10 +143,10 @@ def ingest_document(document_id: int) -> None:
         _mark_failed(doc, "document contains no extractable text")
         return
 
-    provider = get_provider()
     vectors: list[list[float]] = []
     tokens = 0
     try:
+        provider = get_provider()
         with stage("ingest.embed", llm__provider=provider.name, chunk_count=len(pieces)) as span:
             try:
                 for start in range(0, len(pieces), EMBED_BATCH_SIZE):
@@ -158,19 +161,22 @@ def ingest_document(document_id: int) -> None:
                 set_attributes(span, llm__embedding_tokens=tokens, cost_usd=float(cost))
                 budget.record(doc.owner, cost)
     except ProviderError as exc:
-        if not exc.transient:
-            _mark_failed(doc, str(exc) or "embedding failed")
-            return
-        set_attributes(parent, document__status=doc.status)
-        raise
+        if exc.transient:
+            set_attributes(parent, document__status=doc.status)
+            raise
+        # Retrying can't fix it, so store the Chunks for keyword search. Never half embedded:
+        # vectors from batches that did succeed are dropped (their cost is already recorded).
+        logger.warning("document=%s stored without embeddings", doc.pk)
+        vectors = []
 
+    embeddings: list[list[float] | None] = [*vectors] or [None] * len(pieces)
     with stage("ingest.store", chunk_count=len(pieces)), transaction.atomic():
         locked = Document.objects.select_for_update().get(pk=doc.pk, owner=doc.owner)
         if locked.status != Document.Status.PENDING:
             return
         Chunk.objects.bulk_create(
             Chunk(document=locked, owner=locked.owner, index=i, text=t, embedding=v)
-            for i, (t, v) in enumerate(zip(pieces, vectors, strict=True))
+            for i, (t, v) in enumerate(zip(pieces, embeddings, strict=True))
         )
         locked.status = Document.Status.READY
         locked.error = ""

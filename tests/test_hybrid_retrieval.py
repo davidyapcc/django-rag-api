@@ -120,3 +120,20 @@ def test_without_a_question_vector_only_the_text_gate_runs(user, monkeypatch):
     hits = retrieve(user, "Should I use WPA3?", None, top_k=5, max_distance=1.0)
     assert [h.chunk.document_id for h in hits] == [doc.pk]
     assert hits[0].distance is None and hits[0].text_coverage == 1.0
+
+
+def test_chunks_without_a_vector_are_found_by_text_and_skipped_by_the_vector_gate(user, monkeypatch):
+    def down(self, texts):
+        raise providers.ProviderError("quota", transient=False)
+
+    real = providers.FakeProvider.embed
+    monkeypatch.setattr(providers.FakeProvider, "embed", down)
+    doc = ingest(user, Upload("net.txt", "text/plain", NETWORK))
+    monkeypatch.setattr(providers.FakeProvider, "embed", real)
+    assert Chunk.objects.get(document=doc).embedding is None
+
+    q = "Should I use WPA3?"
+    hits = retrieve(user, q, _vector(user, q), top_k=5, max_distance=2.0)  # 2.0: every vector passes
+    assert [h.chunk.document_id for h in hits] == [doc.pk]
+    assert hits[0].distance is None and hits[0].text_coverage == 1.0
+    assert retrieve(user, "something unrelated entirely", _vector(user, q), top_k=5, max_distance=2.0) == []

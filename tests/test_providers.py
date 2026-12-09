@@ -59,6 +59,16 @@ def test_provider_error_transient_flag():
     assert ProviderError("bad request", transient=False).transient is False
 
 
+def test_openai_quota_exhaustion_is_not_transient(openai_provider):
+    """A 429 for an exhausted quota is not cured by retrying, unlike a 429 for rate."""
+    response = MagicMock(status_code=429, headers={})
+    err = openai.APIStatusError("quota", response=response, body={"code": "insufficient_quota"})
+    openai_provider.client.embeddings.create.side_effect = err
+    with pytest.raises(ProviderError) as exc:
+        openai_provider.embed(["x"])
+    assert exc.value.transient is False
+
+
 @pytest.mark.parametrize(
     ("status_code", "expected_transient"),
     [(400, False), (401, False), (408, True), (409, True), (429, True), (500, True), (503, True)],

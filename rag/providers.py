@@ -168,6 +168,8 @@ class OpenAIProvider:
                 )
             except self._openai.APIStatusError as exc:
                 transient = exc.status_code in (408, 409, 429) or exc.status_code >= 500
+                # An exhausted quota is a 429 too, but no retry cures it.
+                transient = transient and getattr(exc, "code", None) != "insufficient_quota"
                 raise ProviderError(f"embedding failed: {exc}", transient=transient) from exc
             except self._openai.OpenAIError as exc:
                 raise ProviderError(f"embedding failed: {exc}", transient=True) from exc
