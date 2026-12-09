@@ -14,5 +14,5 @@ We considered falling back on every failure, including transient ones. We reject
 
 - `Chunk.embedding` is nullable. The vector gate skips null rows; any new vector query must do the same.
 - A Document is never half embedded: if one batch fails for good, vectors from the batches that succeeded are dropped (their cost stays recorded).
-- A keyword-only Document stays that way. Nothing re-embeds it when the vendor comes back; deleting and uploading it again does. The extracted text is kept on the Document (ADR 0006), so a re-embed command is possible later.
+- A keyword-only Document stays that way until an operator runs `manage.py reembed` once the vendor is back. Nothing does it automatically: the free host has no scheduler. The command embeds only Chunks without a vector, goes through the Demo budget and each Owner's Allowance, and can be run again.
 - Semantic matches are lost for those Documents: a question that shares no words with the text finds nothing. Plain `/ask` still needs the vendor for the question's embedding and the answer; the agent's search falls back to keywords.

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import F
 from django.tasks import task
 from django.tasks.base import TaskResultStatus
 from opentelemetry import trace
@@ -185,6 +186,40 @@ def ingest_document(document_id: int) -> None:
         locked.save(update_fields=["status", "error", "chunk_count", "embedding_tokens"])
     set_attributes(parent, document__status=Document.Status.READY, document__chunk_count=len(pieces))
     logger.info("ingested document=%s chunks=%d tokens=%d", doc.pk, len(pieces), tokens)
+
+
+def keyword_only_documents():
+    """Ready Documents with at least one Chunk stored without a vector (ADR 0008), any Owner:
+    this is for the operator's `reembed` command, not for a request."""
+    return (
+        Document.objects.filter(status=Document.Status.READY, chunks__embedding__isnull=True)
+        .select_related("owner")
+        .distinct()
+    )
+
+
+def reembed_document(doc: Document) -> int:
+    """Embed the Chunks `doc` was stored without and return how many. All or nothing: if the
+    provider fails part-way, no Chunk changes (the spend so far is still recorded)."""
+    chunks = list(Chunk.objects.filter(document=doc, owner=doc.owner, embedding__isnull=True))
+    budget.ensure_available(doc.owner)
+    provider = get_provider()
+    vectors: list[list[float]] = []
+    tokens = 0
+    try:
+        for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+            result = provider.embed([c.text for c in chunks[start : start + EMBED_BATCH_SIZE]])
+            vectors.extend(result.vectors)
+            tokens += result.usage.input_tokens
+    finally:
+        budget.record(doc.owner, embedding_cost(Usage(input_tokens=tokens)))
+    for chunk, vector in zip(chunks, vectors, strict=True):
+        chunk.embedding = vector
+    with transaction.atomic():
+        Chunk.objects.bulk_update(chunks, ["embedding"])
+        Document.objects.filter(pk=doc.pk).update(embedding_tokens=F("embedding_tokens") + tokens)
+    logger.info("re-embedded document=%s chunks=%d tokens=%d", doc.pk, len(chunks), tokens)
+    return len(chunks)
 
 
 def fail_document(document_id: int, error: str = "embedding provider unavailable") -> None:
