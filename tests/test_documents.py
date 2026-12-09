@@ -1,3 +1,7 @@
+import io
+from email.message import Message
+from urllib.error import HTTPError
+
 import pytest
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -192,3 +196,31 @@ def test_failed_publish_marks_document_failed_and_allows_reupload(
     retry_resp = auth_api.post("/api/v1/documents/", {"file": coffee_file}, format="multipart")
     assert retry_resp.status_code == 202
     assert retry_resp.json()["status"] == "ready"
+
+
+def test_failed_publish_logs_the_queue_reply_but_no_secret_or_title(
+    auth_api, coffee_file, settings, monkeypatch, caplog
+):
+    from apps.documents import qstash
+
+    settings.TASKS = {"default": {"BACKEND": "apps.documents.qstash.QStashBackend"}}
+    settings.QSTASH_TOKEN = "tok-secret"
+
+    def rejected_post(url: str, headers: dict[str, str], body: bytes) -> dict:
+        reply = io.BytesIO(b'{"error":"invalid token"}')
+        raise HTTPError(url, 401, "Unauthorized", Message(), reply)
+
+    def bad_header_post(url: str, headers: dict[str, str], body: bytes) -> dict:
+        raise ValueError(f"Invalid header value {headers['Authorization']}")
+
+    for broken_post in (rejected_post, bad_header_post):
+        monkeypatch.setattr(qstash, "_post", broken_post)
+        coffee_file.seek(0)
+        auth_api.post("/api/v1/documents/", {"file": coffee_file}, format="multipart")
+
+    assert "HTTPError" in caplog.text
+    assert "Unauthorized" in caplog.text
+    assert "invalid token" in caplog.text
+    assert "ValueError" in caplog.text
+    assert "tok-secret" not in caplog.text
+    assert coffee_file.name not in caplog.text
