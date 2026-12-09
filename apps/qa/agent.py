@@ -55,6 +55,9 @@ say you don't know and cite nothing."""
 
 REMINDER = "Call final_answer now with your answer and the ids of the chunks you used."
 LAST_STEP = f"You have one step left. {REMINDER}"
+KEYWORD_ONLY = (
+    "Semantic search is unavailable, so these are keyword matches only: search with the exact words."
+)
 STEP_LIMIT_ANSWER = "I couldn't finish researching this within the step limit. Try a narrower question."
 
 
@@ -249,25 +252,28 @@ class _Run:
 
     def search_documents(self, args: _SearchArgs) -> tuple[str, int]:
         document_ids = self._own_documents(args.document_ids) if args.document_ids else self.document_ids
-        provider = get_provider()
         try:
             budget.ensure_available(self.owner)
         except budget.BudgetExceededError as exc:
             raise _Stop(AgentRun.Status.BUDGET) from exc
-        embedded = provider.embed([args.query])
-        self.embedding_tokens += embedded.usage.input_tokens
-        self.charge(embedding_cost(embedded.usage))
+        vector, max_distance = None, 0.0
+        try:
+            provider = get_provider()
+            embedded = provider.embed([args.query])
+        except ProviderError as exc:
+            # Embeddings are down (quota, outage): the full-text gate alone still finds exact words.
+            logger.warning("agent search: embedding failed (%s), keyword search only", type(exc).__name__)
+        else:
+            self.embedding_tokens += embedded.usage.input_tokens
+            self.charge(embedding_cost(embedded.usage))
+            vector, max_distance = embedded.vectors[0], provider.max_distance
         hits = retrieve(
-            self.owner,
-            args.query,
-            embedded.vectors[0],
-            args.top_k or settings.RAG_TOP_K,
-            provider.max_distance,
-            document_ids,
+            self.owner, args.query, vector, args.top_k or settings.RAG_TOP_K, max_distance, document_ids
         )
         for h in hits:
             self.seen[h.chunk.pk] = None
-        return ("\n\n".join(_fence(h.chunk) for h in hits) or "No matching chunks."), len(hits)
+        content = "\n\n".join(_fence(h.chunk) for h in hits) or "No matching chunks."
+        return (content if vector else f"{KEYWORD_ONLY}\n\n{content}"), len(hits)
 
     def read_chunks(self, args: _ReadArgs) -> tuple[str, int]:
         (doc_id,) = self._own_documents([args.document_id])

@@ -97,7 +97,7 @@ def _text_gate(owner, question, top_k, min_coverage, document_ids) -> list[tuple
 def retrieve(
     owner,
     question: str,
-    question_vector: list[float],
+    question_vector: list[float] | None,
     top_k: int,
     max_distance: float,
     document_ids: list[int] | None = None,
@@ -105,8 +105,11 @@ def retrieve(
     """Hybrid retrieval. A Chunk is a candidate if it passes either gate: vector distance within
     the provider's max_distance, or full-text coverage of the question at or above
     RAG_MIN_TEXT_COVERAGE. Both gates scope by Owner in their own SQL. Candidates are ordered by
-    reciprocal rank fusion; no candidates means the caller Abstains."""
-    vector = _vector_gate(owner, question_vector, top_k, max_distance, document_ids)
+    reciprocal rank fusion; no candidates means the caller Abstains. Without a question vector
+    (the embedding call failed) only the full-text gate runs."""
+    vector = (
+        _vector_gate(owner, question_vector, top_k, max_distance, document_ids) if question_vector else []
+    )
     text = _text_gate(owner, question, top_k, settings.RAG_MIN_TEXT_COVERAGE, document_ids)
 
     scores: dict[int, float] = {}

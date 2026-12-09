@@ -220,6 +220,28 @@ def test_tools_cannot_reach_other_owners_documents(user, other_doc, coffee_doc, 
     assert not Chunk.objects.filter(document=other_doc, pk__in=run.seen_chunk_ids).exists()
 
 
+def test_search_falls_back_to_keywords_when_embedding_fails(user, coffee_doc, scripted, monkeypatch):
+    """Embeddings down (quota, outage): the search still finds Chunks by their words, and says so."""
+    from rag.providers import FakeProvider
+
+    def down(self, texts):
+        raise ProviderError("embedding failed: 429 insufficient_quota")
+
+    monkeypatch.setattr(FakeProvider, "embed", down)
+    own = set(Chunk.objects.filter(document=coffee_doc).values_list("pk", flat=True))
+    model = scripted(
+        turn(search("French press coarse grind")),
+        lambda results: AgentTurn("", [final("Coarse.", list(own))], "m", Usage(), "tool_use"),
+    )
+    run = run_agent(user, "grind?")
+    (result,) = model.session.results
+    assert not result.is_error
+    assert result.content.startswith(agent_module.KEYWORD_ONLY) and "coarse grind" in result.content
+    assert run.status == AgentRun.Status.ANSWERED
+    assert run.embedding_tokens == 0
+    assert run.cited_chunks.exists()
+
+
 def test_list_and_read_chunks(user, coffee_doc, scripted):
     model = scripted(
         turn(

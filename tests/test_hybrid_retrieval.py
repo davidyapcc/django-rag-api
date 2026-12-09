@@ -111,3 +111,12 @@ def test_top_k_caps_the_fused_list(user, monkeypatch):
     monkeypatch.setattr(services, "_vector_gate", lambda *a: [(ids[0], 0.1)])
     q = "Should I use WPA3?"
     assert len(retrieve(user, q, [0.0], top_k=1, max_distance=1.0)) == 1
+
+
+def test_without_a_question_vector_only_the_text_gate_runs(user, monkeypatch):
+    doc = ingest(user, Upload("net.txt", "text/plain", NETWORK))
+    ingest(user, Upload("coffee.txt", "text/plain", COFFEE))
+    monkeypatch.setattr(services, "_vector_gate", lambda *a: pytest.fail("vector gate ran without a vector"))
+    hits = retrieve(user, "Should I use WPA3?", None, top_k=5, max_distance=1.0)
+    assert [h.chunk.document_id for h in hits] == [doc.pk]
+    assert hits[0].distance is None and hits[0].text_coverage == 1.0
