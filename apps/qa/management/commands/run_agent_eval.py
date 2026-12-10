@@ -3,6 +3,7 @@ import json
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
+from apps.qa.agent import RUNTIMES
 from evals.agent_runner import run_agent_eval
 
 # Floors (and one ceiling) the agent must clear. expected_tool_rate is reported only.
@@ -16,29 +17,59 @@ MIN_THRESHOLDS = {
 }
 MAX_THRESHOLDS = {"tool_error_rate": 0.1}
 
+# Rows of the side-by-side table printed for --runtime both.
+COMPARED = [*MIN_THRESHOLDS, *MAX_THRESHOLDS, "expected_tool_rate", "mean_model_calls", "mean_tool_calls"]
+COMPARED += ["p95_latency_ms", "cost_usd"]
+
 
 class Command(BaseCommand):
     help = (
-        "Run the agent golden-question eval against AGENT_PROVIDER (embeddings from LLM_PROVIDER). "
-        "Exits non-zero on regression."
+        "Run the agent golden-question eval against AGENT_PROVIDER (embeddings from LLM_PROVIDER) on "
+        "one runtime or both. Exits non-zero on regression."
     )
 
     def add_arguments(self, parser):
         parser.add_argument("--verbose-cases", action="store_true", help="print every run's tools and answer")
+        parser.add_argument(
+            "--runtime",
+            choices=[*RUNTIMES, "both"],
+            help="loop (hand-written), langgraph, or both side by side; default AGENT_RUNTIME",
+        )
 
     def handle(self, *args, **options):
-        report = run_agent_eval()
-        summary = report.as_dict()
-        summary["agent_provider"] = settings.AGENT_PROVIDER
-        summary["llm_provider"] = settings.LLM_PROVIDER
-        if options["verbose_cases"]:
-            for c in report.cases:
-                self.stdout.write(
-                    f"- {c.question}\n    tools: {', '.join(c.tools) or 'none'}\n    -> {c.answer}"
-                )
-        self.stdout.write(json.dumps(summary, indent=2))
-        failed = {k: summary[k] for k, floor in MIN_THRESHOLDS.items() if summary[k] < floor}
-        failed |= {k: summary[k] for k, ceiling in MAX_THRESHOLDS.items() if summary[k] > ceiling}
-        if failed:
-            raise CommandError(f"agent eval below threshold: {failed}")
+        chosen = options["runtime"] or settings.AGENT_RUNTIME
+        runtimes = list(RUNTIMES) if chosen == "both" else [chosen]
+        summaries, failures = {}, {}
+        for runtime in runtimes:
+            report = run_agent_eval(runtime=runtime)
+            summary = report.as_dict()
+            summary |= {
+                "agent_runtime": runtime,
+                "agent_provider": settings.AGENT_PROVIDER,
+                "llm_provider": settings.LLM_PROVIDER,
+            }
+            if options["verbose_cases"]:
+                self.stdout.write(f"[{runtime}]")
+                for c in report.cases:
+                    self.stdout.write(
+                        f"- {c.question}\n    tools: {', '.join(c.tools) or 'none'}\n    -> {c.answer}"
+                    )
+            self.stdout.write(json.dumps(summary, indent=2))
+            summaries[runtime] = summary
+            failed = {k: summary[k] for k, floor in MIN_THRESHOLDS.items() if summary[k] < floor}
+            failed |= {k: summary[k] for k, ceiling in MAX_THRESHOLDS.items() if summary[k] > ceiling}
+            if failed:
+                failures[runtime] = failed
+        if len(runtimes) > 1:
+            self.stdout.write(_table(summaries))
+        if failures:
+            raise CommandError(f"agent eval below threshold: {failures}")
         self.stdout.write(self.style.SUCCESS("agent eval passed"))
+
+
+def _table(summaries: dict[str, dict]) -> str:
+    """A Markdown table, one column per runtime, ready to paste into the README."""
+    names = list(summaries)
+    lines = ["| metric | " + " | ".join(names) + " |", "|---" * (len(names) + 1) + "|"]
+    lines += [f"| {m} | " + " | ".join(str(summaries[n][m]) for n in names) + " |" for m in COMPARED]
+    return "\n".join(lines)

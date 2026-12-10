@@ -63,6 +63,11 @@ class UsageSummarySerializer(serializers.Serializer):
 class AgentRunRequestSerializer(serializers.Serializer):
     question = serializers.CharField(max_length=2000)
     document_ids = serializers.ListField(child=serializers.IntegerField(), required=False, max_length=50)
+    runtime = serializers.ChoiceField(
+        choices=AgentRun.Runtime.choices,
+        required=False,
+        help_text="loop (hand-written tool loop) or langgraph; defaults to AGENT_RUNTIME.",
+    )
 
 
 class AgentStepSerializer(serializers.Serializer):
@@ -85,6 +90,7 @@ class AgentRunSerializer(serializers.ModelSerializer):
             "question",
             "answer",
             "status",
+            "runtime",
             "citations",
             "steps",
             "provider",

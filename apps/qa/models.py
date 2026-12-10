@@ -44,10 +44,15 @@ class AgentRun(models.Model):
         BUDGET = "budget"  # the Demo budget or the Allowance ran out mid-run
         FAILED = "failed"  # the provider failed mid-run; the spend so far is still recorded
 
+    class Runtime(models.TextChoices):
+        LOOP = "loop"  # the hand-written tool loop (apps/qa/agent.py)
+        LANGGRAPH = "langgraph"  # the same tools and guards as a LangGraph graph (ADR 0009)
+
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="agent_runs")
     question = models.TextField()
     answer = models.TextField(blank=True)
     status = models.CharField(max_length=16, choices=Status.choices)
+    runtime = models.CharField(max_length=16, choices=Runtime.choices, default=Runtime.LOOP)
     cited_chunks = models.ManyToManyField("documents.Chunk", blank=True, related_name="+")
     # Every Chunk a tool showed the model; only these can be cited.
     seen_chunk_ids = models.JSONField(default=list)

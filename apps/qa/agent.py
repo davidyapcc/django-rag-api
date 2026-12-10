@@ -16,7 +16,8 @@ import json
 import logging
 import operator
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -38,6 +39,7 @@ from .services import NO_ANSWER, DocumentNotReadyError, retrieve
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "document-research"
+RUNTIMES = ("loop", "langgraph")
 
 SYSTEM_PROMPT = """You are a research assistant. You answer questions using only the user's uploaded
 documents, which you reach through tools.
@@ -59,6 +61,9 @@ KEYWORD_ONLY = (
     "Semantic search is unavailable, so these are keyword matches only: search with the exact words."
 )
 STEP_LIMIT_ANSWER = "I couldn't finish researching this within the step limit. Try a narrower question."
+BUDGET_ANSWER = "The demo budget ran out before I could finish."
+TOOL_LIMIT = "tool call limit reached; answer now"
+INVALID_FINAL = "invalid final_answer arguments"
 
 
 def _nullable(schema: dict) -> dict:
@@ -319,49 +324,81 @@ def _stored_arguments(arguments: dict) -> dict:
     return arguments if len(json.dumps(arguments)) <= 2000 else {"__truncated__": True}
 
 
-def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
+def validate_arguments(name: str, arguments: dict) -> _Args:
+    """The tool's arguments, checked against its pydantic model. Raises ToolError (for the model)."""
+    if name not in _TOOLS:
+        raise ToolError(f"unknown tool {name!r}")
+    schema, _ = _TOOLS[name]
+    try:
+        return schema.model_validate(arguments)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors()
+        )
+        raise ToolError(f"invalid arguments: {problems}") from exc
+
+
+def run_tool(run: _Run, name: str, arguments: dict) -> tuple[str, int]:
+    """Validate and run one tool for this run's Owner: (content for the model, items found)."""
+    args = validate_arguments(name, arguments)
+    return _TOOLS[name][1](run, args)
+
+
+@dataclass
+class _ToolOutcome:
+    is_error: bool = False
+    count: int = 0
+
+
+@contextmanager
+def tool_span(run: _Run, name: str, call_id: str, arguments: dict, step: int) -> Iterator[_ToolOutcome]:
+    """The `execute_tool` span and the Step record around one tool call. The caller fills in the
+    outcome; both runtimes record Steps the same way."""
     started = time.monotonic()
+    outcome = _ToolOutcome()
     with stage(
-        f"execute_tool {call.name}",
+        f"execute_tool {name}",
         gen_ai__operation__name="execute_tool",
-        gen_ai__tool__name=call.name,
-        gen_ai__tool__call__id=call.id,
+        gen_ai__tool__name=name,
+        gen_ai__tool__call__id=call_id,
         gen_ai__tool__type="function",
     ) as span:
-        count = 0
-        try:
-            if call.name not in _TOOLS:
-                raise ToolError(f"unknown tool {call.name!r}")
-            schema, fn = _TOOLS[call.name]
-            try:
-                args = schema.model_validate(call.arguments)
-            except ValidationError as exc:
-                problems = "; ".join(
-                    f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors()
-                )
-                raise ToolError(f"invalid arguments: {problems}") from exc
-            content, count = fn(run, args)
-            result = ToolResult(call.id, content)
-        except ToolError as exc:
-            result = ToolResult(call.id, str(exc), is_error=True)
-        set_attributes(span, tool__is_error=result.is_error, tool__result_count=count)
+        yield outcome
+        set_attributes(span, tool__is_error=outcome.is_error, tool__result_count=outcome.count)
     run.steps.append(
         {
             "step": step,
-            "tool": call.name,
-            "arguments": _stored_arguments(call.arguments),
-            "is_error": result.is_error,
-            "result_count": count,
+            "tool": name,
+            "arguments": _stored_arguments(arguments),
+            "is_error": outcome.is_error,
+            "result_count": outcome.count,
             "latency_ms": int((time.monotonic() - started) * 1000),
         }
     )
+
+
+def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
+    with tool_span(run, call.name, call.id, call.arguments, step) as outcome:
+        try:
+            content, outcome.count = run_tool(run, call.name, call.arguments)
+            result = ToolResult(call.id, content)
+        except ToolError as exc:
+            result = ToolResult(call.id, str(exc), is_error=True)
+        outcome.is_error = result.is_error
     return result
 
 
-def run_agent(owner, question: str, document_ids: list[int] | None = None) -> AgentRun:
-    """Research and answer a question with the configured agent model. Raises BudgetExceededError
-    before anything is spent if no budget is left; a later budget stop or provider failure is
-    saved on the AgentRun (provider failures are then re-raised)."""
+def run_agent(
+    owner, question: str, document_ids: list[int] | None = None, runtime: str | None = None
+) -> AgentRun:
+    """Research and answer a question with the configured agent model, on the hand-written loop
+    (`loop`) or the LangGraph graph (`langgraph`, apps/qa/langgraph_agent.py); AGENT_RUNTIME picks
+    when `runtime` is None. Raises BudgetExceededError before anything is spent if no budget is
+    left; a later budget stop or provider failure is saved on the AgentRun (provider failures are
+    then re-raised)."""
+    runtime = runtime or settings.AGENT_RUNTIME
+    if runtime not in RUNTIMES:
+        raise ValueError(f"unknown agent runtime: {runtime}")
     if (
         document_ids
         and Document.objects.filter(owner=owner, pk__in=document_ids)
@@ -377,9 +414,15 @@ def run_agent(owner, question: str, document_ids: list[int] | None = None) -> Ag
         gen_ai__agent__name=AGENT_NAME,
         gen_ai__provider__name=model.name,
         gen_ai__request__model=model.model,
+        agent__runtime=runtime,
         owner__id=owner.pk,
     ) as span:
-        agent_run = _run_agent(owner, question, document_ids, model)
+        if runtime == "langgraph":
+            from .langgraph_agent import run_graph  # imports LangChain only when it is used
+
+            agent_run = run_graph(owner, question, document_ids, model)
+        else:
+            agent_run = _run_agent(owner, question, document_ids, model)
         set_attributes(
             span,
             agent_run__id=agent_run.pk,
@@ -433,9 +476,7 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
                 try:
                     args = _FinalArgs.model_validate(final.arguments)
                 except ValidationError:
-                    session.add_tool_results(
-                        [ToolResult(c.id, "invalid final_answer arguments", True) for c in turn.tool_calls]
-                    )
+                    session.add_tool_results([ToolResult(c.id, INVALID_FINAL, True) for c in turn.tool_calls])
                     continue
                 status, answer, cited = AgentRun.Status.ANSWERED, args.answer, args.cited_chunk_ids
                 break
@@ -455,17 +496,33 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
             results = []
             for i, call in enumerate(turn.tool_calls):
                 if i >= budget_left:
-                    results.append(ToolResult(call.id, "tool call limit reached; answer now", is_error=True))
+                    results.append(ToolResult(call.id, TOOL_LIMIT, is_error=True))
                     continue
                 results.append(_execute(run, call, run.model_calls))
             session.add_tool_results(results)
             if run.model_calls == settings.AGENT_MAX_STEPS - 1:
                 session.add_reminder(LAST_STEP)
     except _Stop as stop:
-        status, answer, cited = stop.status, "The demo budget ran out before I could finish.", []
+        status, answer, cited = stop.status, BUDGET_ANSWER, []
     except ProviderError as exc:
         status, answer, cited, error = AgentRun.Status.FAILED, "", [], exc
 
+    return finish(owner, question, run, model, "loop", status, answer, cited, started, error)
+
+
+def finish(
+    owner,
+    question: str,
+    run: _Run,
+    model: AgentModel,
+    runtime: str,
+    status: str,
+    answer: str,
+    cited: list[int],
+    started: float,
+    error: ProviderError | None = None,
+) -> AgentRun:
+    """Save the AgentRun with its spend and Citations, then re-raise a provider failure."""
     # Never trust the model's citations: keep only Chunks a tool actually showed it.
     cited_ids = [cid for cid in dict.fromkeys(cited) if cid in run.seen]
     agent_run = AgentRun.objects.create(
@@ -473,6 +530,7 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
         question=question,
         answer=answer,
         status=status,
+        runtime=runtime,
         seen_chunk_ids=list(run.seen),
         steps=run.steps,
         provider=model.name,
@@ -486,8 +544,9 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
     )
     agent_run.cited_chunks.set(Chunk.objects.filter(owner=owner, pk__in=cited_ids))
     logger.info(
-        "agent run=%s status=%s model_calls=%d tool_calls=%d tool_errors=%d cited=%d cost_usd=%s",
+        "agent run=%s runtime=%s status=%s model_calls=%d tool_calls=%d tool_errors=%d cited=%d cost_usd=%s",
         agent_run.pk,
+        runtime,
         status,
         run.model_calls,
         len(run.steps),

@@ -21,6 +21,7 @@ env = environ.Env(
     EMBEDDING_PRICE_PER_MTOK=(float, 0.02),
     # The research agent's tool-calling model: "fake" or "anthropic".
     AGENT_PROVIDER=(str, "fake"),
+    AGENT_RUNTIME=(str, "loop"),
     ANTHROPIC_API_KEY=(str, ""),
     ANTHROPIC_MODEL=(str, "claude-haiku-5-5"),
     ANTHROPIC_EFFORT=(str, "medium"),
@@ -174,6 +175,7 @@ CHAT_OUTPUT_PRICE_PER_MTOK = env("CHAT_OUTPUT_PRICE_PER_MTOK")
 EMBEDDING_PRICE_PER_MTOK = env("EMBEDDING_PRICE_PER_MTOK")
 # Research agent (ADR 0007). Embeddings for its searches still come from LLM_PROVIDER.
 AGENT_PROVIDER = env("AGENT_PROVIDER")
+AGENT_RUNTIME = env("AGENT_RUNTIME")  # loop (hand-written) | langgraph; a request can pick either
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY")
 ANTHROPIC_MODEL = env("ANTHROPIC_MODEL")
 ANTHROPIC_EFFORT = env("ANTHROPIC_EFFORT")

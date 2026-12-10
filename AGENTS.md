@@ -4,7 +4,7 @@ Django + DRF document Q&A API: uploads are chunked, embedded into Postgres/pgvec
 
 ## Done means green
 
-A change is done when every gate in `.github/workflows/ci.yml` passes locally: ruff (check + format), mypy, `makemigrations --check`, pytest (coverage floor 90%), `manage.py run_eval`, `manage.py run_agent_eval`, and the `helm` job (lint, kubeconform, kind install, `helm test`; needs Docker, kind, helm and kubeconform, so run it when you touch `deploy/helm/`, the Dockerfile, settings or the health views). Tests and both evals need Postgres with the pgvector extension at `DATABASE_URL` (see `.env.example`); run them with `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake`.
+A change is done when every gate in `.github/workflows/ci.yml` passes locally: ruff (check + format), mypy, `makemigrations --check`, pytest (coverage floor 90%), `manage.py run_eval`, `manage.py run_agent_eval --runtime both`, and the `helm` job (lint, kubeconform, kind install, `helm test`; needs Docker, kind, helm and kubeconform, so run it when you touch `deploy/helm/`, the Dockerfile, settings or the health views). Tests and both evals need Postgres with the pgvector extension at `DATABASE_URL` (see `.env.example`); run them with `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake`.
 
 ## Invariants
 
@@ -14,17 +14,20 @@ A change is done when every gate in `.github/workflows/ci.yml` passes locally: r
 - **Telemetry carries no content.** Span names, attributes and events, and Sentry events, never include question, answer, document or chunk text, or document titles: both leave the tenant boundary. Ids, counts, tokens, cost, distances and stack traces are fine. Database spans keep SQL placeholders only (no bound parameters); `apps/core/errors.py` scrubs Sentry events, so keep a test that greps the serialised event for content when you touch it.
 - **Spend goes through the Demo budget and the Allowance.** Any new code path that calls the provider calls `budget.ensure_available(owner)` before and `budget.record(owner, cost)` after (see `apps/core/budget.py`); one call covers both caps. In the agent loop that is every model call and every embedding, and a call the vendor billed but the loop can't use (refused, cut off) is recorded before the run fails.
 - **Agent tools are bound to the Owner.** Tools in `apps/qa/agent.py` take the Owner from the run, never from model arguments, and an id that isn't the Owner's reads exactly like one that doesn't exist. Add a cross-owner test for any new tool.
+- **Two agent Runtimes, one set of rules.** The hand-written loop (`apps/qa/agent.py`) and the LangGraph graph (`apps/qa/langgraph_agent.py`, ADR 0009) share the prompt, tool schemas, tool functions, Step records, budget checks and `finish()`. Put a new rule in the shared code, or in both runtimes; `tests/test_agent.py` runs every behaviour test on both, so add new agent tests there. LangSmith stays forced off (`tracing_context(enabled=False)`), since it would send content to a third party.
 - **Offline by default.** Tests, CI and both evals run on `FakeProvider` and `FakeAgentModel`; stub the vendor client (see `tests/test_providers.py`, `tests/test_agent_models.py`) to test provider code. A live API call belongs only in a manual `run_eval` with `LLM_PROVIDER=openai` or `run_agent_eval` with `AGENT_PROVIDER=anthropic`.
 
 ## Layout conventions
 
 - Views stay thin (validate, call a service, map errors to status codes). The API (`apps/*/views.py`) and the web UI (`apps/web/`) are two front doors onto the same services; put rules in the service so both get them. Logic lives in `apps/*/services.py`; provider-agnostic RAG pieces live in `rag/`.
 - Domain terms (Owner, Document, Chunk, Query, Follow-up, Citation, Agent run, Step, Guest, Demo budget, Allowance) are defined in `CONTEXT.md`; use them in code and copy.
-- A new LLM vendor is one class implementing the `LLMProvider` protocol in `rag/providers.py`, plus a branch in `_build`. Each provider owns its `max_distance`, because embedding models differ in scale. A new agent vendor is one `AgentModel` plus its session in `rag/agent_models.py`, plus a branch in `_build`; tool schemas follow the strict-mode rules on `ToolSpec`.
+- A new LLM vendor is one class implementing the `LLMProvider` protocol in `rag/providers.py`, plus a branch in `_build`. Each provider owns its `max_distance`, because embedding models differ in scale. A new agent vendor is one `AgentModel` plus its session in `rag/agent_models.py`, plus a branch in `_build`; tool schemas follow the strict-mode rules on `ToolSpec`. The LangGraph runtime then gets it through `SessionChatModel` (`rag/langchain_models.py`), or through a LangChain chat model of its own, as Claude does.
 - Model names and token prices are settings fed by env vars, so a price change is a config change.
 
 ## Gotchas
 
+- Don't swap the LangGraph runtime's hand-built graph for `langchain.agents.create_agent` or LangGraph's `ToolNode`: they run parallel tool calls on worker threads, and a Django database connection belongs to one thread, so tools would query outside the caller's transaction (the eval's rollback, the tests).
+- `ChatAnthropic.bind_tools(strict=True)` ignores `strict` for tools already in Anthropic's format; `rag/langchain_models.anthropic_tools` sets it in each tool dict.
 - gunicorn workers are threaded (`--threads`, set in both the Dockerfile and the Helm Deployment) because an Agent run can outlast `--timeout`: a sync worker is killed mid-run and blocks every other request until then. Requests share module-level state, so keep it thread-safe.
 - Liveness (`/api/v1/health/live/`) must never touch the database or another dependency; only readiness (`/api/v1/health/`) does. Otherwise a database outage restarts every pod. The Helm Deployment overrides the image `CMD` (which migrates, for Render) to start gunicorn only; keep migrations in the hook Job.
 - `EMBEDDING_DIM` is baked into the `Chunk.embedding` column. Changing it needs a migration and re-embedding every document.

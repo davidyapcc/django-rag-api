@@ -55,8 +55,8 @@ jobs:
         run: uv run pytest --cov --cov-report=term --create-db
       - name: Retrieval and answer eval (fails the build on regression)
         run: uv run python manage.py migrate --noinput && uv run python manage.py run_eval --verbose-cases
-      - name: Agent eval (tool use, citations, abstention; fails the build on regression)
-        run: uv run python manage.py run_agent_eval --verbose-cases
+      - name: Agent eval on both runtimes (tool use, citations, abstention; fails the build on regression)
+        run: uv run python manage.py run_agent_eval --runtime both --verbose-cases
 
   helm:
     # Builds the image and proves the chart deploys it: migrate Job, probes, helm test.

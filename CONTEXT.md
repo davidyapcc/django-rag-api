@@ -44,6 +44,10 @@ _Avoid_: Conversation, session, chat
 One model call within an Agent run, with the tool calls it asked for.
 _Avoid_: Turn, iteration
 
+**Runtime**:
+Which implementation ran an Agent run: the hand-written loop (`loop`) or the LangGraph graph (`langgraph`). Both use the same tools, prompt and guards, so a Runtime changes how a run is orchestrated, never what it may do.
+_Avoid_: Engine, backend, framework
+
 **Abstain**:
 To answer "I don't know" with no Citations because nothing retrieved was relevant.
 _Avoid_: Refuse, fail
