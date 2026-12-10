@@ -210,19 +210,20 @@ Eval results on the same 9-case golden set:
 
 | Metric | Loop, fake model | LangGraph, fake model | Loop, Claude Haiku 5.5 | LangGraph, Claude Haiku 5.5 |
 | --- | --- | --- | --- | --- |
-| answer_keyword_rate | 0.857 | 0.857 | _pending_ | _pending_ |
-| source_recall | 1.0 | 1.0 | _pending_ | _pending_ |
-| citation_precision | 1.0 | 1.0 | _pending_ | _pending_ |
-| citation_recall | 1.0 | 1.0 | _pending_ | _pending_ |
-| abstain_rate | 1.0 | 1.0 | _pending_ | _pending_ |
-| completion_rate | 1.0 | 1.0 | _pending_ | _pending_ |
-| tool_error_rate | 0.0 | 0.0 | _pending_ | _pending_ |
-| expected_tool_rate | 0.0 | 0.0 | _pending_ | _pending_ |
-| mean_model_calls | 2.0 | 2.0 | _pending_ | _pending_ |
-| mean_tool_calls | 1.56 | 1.56 | _pending_ | _pending_ |
-| p95_latency_ms | 19 | 35 | _pending_ | _pending_ |
+| answer_keyword_rate | 0.857 | 0.857 | 1.0 | 1.0 |
+| source_recall | 1.0 | 1.0 | 1.0 | 1.0 |
+| citation_precision | 1.0 | 1.0 | 1.0 | 1.0 |
+| citation_recall | 1.0 | 1.0 | 1.0 | 1.0 |
+| abstain_rate | 1.0 | 1.0 | 1.0 | 1.0 |
+| completion_rate | 1.0 | 1.0 | 1.0 | 1.0 |
+| tool_error_rate | 0.0 | 0.0 | 0.0 | 0.0 |
+| expected_tool_rate | 0.0 | 0.0 | 1.0 | 1.0 |
+| mean_model_calls | 2.0 | 2.0 | 2.56 | 2.44 |
+| mean_tool_calls | 1.56 | 1.56 | 2.33 | 2.33 |
+| p95_latency_ms | 19 | 35 | 8387 | 8815 |
+| cost_usd (9 runs) | 0.000462 | 0.000462 | 0.006241 | 0.00605 |
 
-The fake model runs identical scripts through both runtimes, so its scores must match exactly (a test checks this); its latency difference is the framework's own overhead, about 15 ms a run. The Claude columns use `LLM_PROVIDER=fake` (keyword retrieval), so they measure the agent, not the embeddings.
+The fake model runs identical scripts through both runtimes, so its scores must match exactly (a test checks this); its latency difference is the framework's own overhead, about 15 ms a run. The Claude columns come from one live run of each on 2026-12-10, with `LLM_PROVIDER=fake` (keyword retrieval), so they measure the agent, not the embeddings. Both runtimes scored 1.0 on every quality metric, made no tool errors and used `calculate` for the arithmetic case, at about USD 0.0007 a run. The small gaps in model calls, latency and cost come from Claude's own choices (on the Venus question the loop's run took 4 model calls and the graph's 3), not the framework: 9 cases is too few to tell the runtimes apart.
 
 What we learned:
 
