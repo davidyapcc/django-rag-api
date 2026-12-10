@@ -18,7 +18,14 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from pydantic import ConfigDict
 
-from .agent_models import AgentModel, AgentSession, AnthropicAgentModel, ToolResult, ToolSpec
+from .agent_models import (
+    AgentModel,
+    AgentSession,
+    AnthropicAgentModel,
+    ToolResult,
+    ToolSpec,
+    anthropic_tools,
+)
 
 
 def _text(message: BaseMessage) -> str:
@@ -81,16 +88,6 @@ class SessionChatModel(BaseChatModel):
             },
         )
         return ChatResult(generations=[ChatGeneration(message=message)])
-
-
-def anthropic_tools(tools: list[ToolSpec]) -> list[dict]:
-    """The tool definitions exactly as the hand-written loop sends them. `strict` is set here:
-    `bind_tools(strict=True)` passes tools already in Anthropic's format through unchanged, so
-    the flag would be silently dropped."""
-    return [
-        {"name": t.name, "description": t.description, "input_schema": t.parameters, "strict": True}
-        for t in tools
-    ]
 
 
 def chat_model(

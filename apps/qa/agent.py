@@ -16,8 +16,7 @@ import json
 import logging
 import operator
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -39,7 +38,7 @@ from .services import NO_ANSWER, DocumentNotReadyError, retrieve
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "document-research"
-RUNTIMES = ("loop", "langgraph")
+RUNTIMES = tuple(AgentRun.Runtime.values)
 
 SYSTEM_PROMPT = """You are a research assistant. You answer questions using only the user's uploaded
 documents, which you reach through tools.
@@ -324,67 +323,44 @@ def _stored_arguments(arguments: dict) -> dict:
     return arguments if len(json.dumps(arguments)) <= 2000 else {"__truncated__": True}
 
 
-def validate_arguments(name: str, arguments: dict) -> _Args:
-    """The tool's arguments, checked against its pydantic model. Raises ToolError (for the model)."""
-    if name not in _TOOLS:
-        raise ToolError(f"unknown tool {name!r}")
-    schema, _ = _TOOLS[name]
-    try:
-        return schema.model_validate(arguments)
-    except ValidationError as exc:
-        problems = "; ".join(
-            f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors()
-        )
-        raise ToolError(f"invalid arguments: {problems}") from exc
-
-
-def run_tool(run: _Run, name: str, arguments: dict) -> tuple[str, int]:
-    """Validate and run one tool for this run's Owner: (content for the model, items found)."""
-    args = validate_arguments(name, arguments)
-    return _TOOLS[name][1](run, args)
-
-
-@dataclass
-class _ToolOutcome:
-    is_error: bool = False
-    count: int = 0
-
-
-@contextmanager
-def tool_span(run: _Run, name: str, call_id: str, arguments: dict, step: int) -> Iterator[_ToolOutcome]:
-    """The `execute_tool` span and the Step record around one tool call. The caller fills in the
-    outcome; both runtimes record Steps the same way."""
+def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
+    """Validate and run one tool call for this run's Owner, inside its `execute_tool` span, and
+    record the Step. Both runtimes run their tools through here."""
     started = time.monotonic()
-    outcome = _ToolOutcome()
     with stage(
-        f"execute_tool {name}",
+        f"execute_tool {call.name}",
         gen_ai__operation__name="execute_tool",
-        gen_ai__tool__name=name,
-        gen_ai__tool__call__id=call_id,
+        gen_ai__tool__name=call.name,
+        gen_ai__tool__call__id=call.id,
         gen_ai__tool__type="function",
     ) as span:
-        yield outcome
-        set_attributes(span, tool__is_error=outcome.is_error, tool__result_count=outcome.count)
-    run.steps.append(
-        {
-            "step": step,
-            "tool": name,
-            "arguments": _stored_arguments(arguments),
-            "is_error": outcome.is_error,
-            "result_count": outcome.count,
-            "latency_ms": int((time.monotonic() - started) * 1000),
-        }
-    )
-
-
-def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
-    with tool_span(run, call.name, call.id, call.arguments, step) as outcome:
+        count = 0
         try:
-            content, outcome.count = run_tool(run, call.name, call.arguments)
+            if call.name not in _TOOLS:
+                raise ToolError(f"unknown tool {call.name!r}")
+            schema, fn = _TOOLS[call.name]
+            try:
+                args = schema.model_validate(call.arguments)
+            except ValidationError as exc:
+                problems = "; ".join(
+                    f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors()
+                )
+                raise ToolError(f"invalid arguments: {problems}") from exc
+            content, count = fn(run, args)
             result = ToolResult(call.id, content)
         except ToolError as exc:
             result = ToolResult(call.id, str(exc), is_error=True)
-        outcome.is_error = result.is_error
+        set_attributes(span, tool__is_error=result.is_error, tool__result_count=count)
+    run.steps.append(
+        {
+            "step": step,
+            "tool": call.name,
+            "arguments": _stored_arguments(call.arguments),
+            "is_error": result.is_error,
+            "result_count": count,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    )
     return result
 
 

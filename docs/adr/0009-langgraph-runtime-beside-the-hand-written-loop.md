@@ -19,7 +19,7 @@ Four framework defaults had to be worked around:
 
 ## Consequences
 
-- 21 more packages (LangGraph, langchain-core, langchain-anthropic, LangSmith and their dependencies, including a second HTTP client, `httpx`, beside the Anthropic SDK's `httpx2`). LangChain is imported only when a `langgraph` run happens.
-- The graph is compiled once and shared. Everything that belongs to one run (the ledger, the chat model, the Owner-bound tools) travels in the graph's runtime context, so concurrent requests on gunicorn's threads never share state.
-- The orchestration logic is about 3 times longer (about 210 lines against the loop's 65, counting code only), plus a 78-line model adapter. Offline, the graph adds about 15 ms a run, which is small next to a Claude call.
+- 21 more packages (LangGraph, langchain-core, langchain-anthropic, LangSmith and their dependencies, including a second HTTP client, `httpx`, beside the Anthropic SDK's `httpx2`). LangChain is imported only when a `langgraph` run happens. Sentry's auto-enabling integrations are off for that reason: its LangChain integration would import LangChain in every worker, and it reports handled stops (a budget stop, a Claude outage) as unhandled errors.
+- The graph is compiled once and shared. Everything that belongs to one run (the ledger with its Owner, and the chat model) travels in the graph's runtime context, so concurrent requests on gunicorn's threads never share state.
+- The orchestration logic is about 3 times longer (about 180 lines against the loop's 65, counting code only), plus an 80-line model adapter. Offline, the graph adds about 15 ms a run, which is small next to a Claude call.
 - What LangGraph would buy if the agent grows: checkpoints to pause and resume a run, human approval between steps, streaming each node's updates, sub-graphs for several agents, and a drawable graph. None is needed today, which is why the loop stays the default.

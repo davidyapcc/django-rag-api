@@ -27,7 +27,8 @@ A change is done when every gate in `.github/workflows/ci.yml` passes locally: r
 ## Gotchas
 
 - Don't swap the LangGraph runtime's hand-built graph for `langchain.agents.create_agent` or LangGraph's `ToolNode`: they run parallel tool calls on worker threads, and a Django database connection belongs to one thread, so tools would query outside the caller's transaction (the eval's rollback, the tests).
-- `ChatAnthropic.bind_tools(strict=True)` ignores `strict` for tools already in Anthropic's format; `rag/langchain_models.anthropic_tools` sets it in each tool dict.
+- `ChatAnthropic.bind_tools(strict=True)` ignores `strict` for tools already in Anthropic's format; `rag/agent_models.anthropic_tools` sets it in each tool dict, for both runtimes.
+- Sentry's auto-enabling integrations stay off (`apps/core/errors.py`). With them on, installing a library adds its Sentry integration unasked; the LangChain one reports handled stops as unhandled errors and imports LangChain in every worker.
 - gunicorn workers are threaded (`--threads`, set in both the Dockerfile and the Helm Deployment) because an Agent run can outlast `--timeout`: a sync worker is killed mid-run and blocks every other request until then. Requests share module-level state, so keep it thread-safe.
 - Liveness (`/api/v1/health/live/`) must never touch the database or another dependency; only readiness (`/api/v1/health/`) does. Otherwise a database outage restarts every pod. The Helm Deployment overrides the image `CMD` (which migrates, for Render) to start gunicorn only; keep migrations in the hook Job.
 - `EMBEDDING_DIM` is baked into the `Chunk.embedding` column. Changing it needs a migration and re-embedding every document.

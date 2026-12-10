@@ -26,7 +26,6 @@ from django.conf import settings
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import Runnable
-from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
@@ -35,7 +34,7 @@ from langsmith import tracing_context
 from pydantic import ValidationError
 
 from apps.core import budget
-from rag.agent_models import _UNUSABLE_STOPS, FINAL_ANSWER, AgentModel, _transient
+from rag.agent_models import _UNUSABLE_STOPS, FINAL_ANSWER, AgentModel, ToolCall, claude_errors
 from rag.langchain_models import chat_model
 from rag.pricing import token_cost
 from rag.providers import ProviderError
@@ -52,12 +51,11 @@ from .agent import (
     SYSTEM_PROMPT,
     TOOL_LIMIT,
     TOOLS,
-    ToolError,
+    _execute,
     _FinalArgs,
     _Run,
     _Stop,
     finish,
-    tool_span,
 )
 from .models import AgentRun
 
@@ -81,35 +79,7 @@ class Context:
     model: AgentModel
     chat: Runnable[LanguageModelInput, AIMessage]
     is_vendor: bool  # Claude, not a session wrapper: gets an LLM client span
-    tools: dict[str, BaseTool]
     started: float
-
-
-# --- tools ------------------------------------------------------------------------------------
-
-
-def _tool(run: _Run, name: str, description: str, parameters: dict) -> BaseTool:
-    """A LangChain tool bound to this run's Owner. The model sees `parameters` (the strict schema);
-    the arguments are checked by the same pydantic models as in the hand-written loop."""
-
-    def call(**arguments: Any) -> tuple[str, int]:
-        try:
-            return agent.run_tool(run, name, arguments)
-        except ToolError as exc:
-            raise ToolException(str(exc)) from exc
-
-    return StructuredTool.from_function(
-        call,
-        name=name,
-        description=description,
-        args_schema=parameters,
-        response_format="content_and_artifact",  # artifact: how many items the tool found
-        handle_tool_error=True,  # a ToolException goes back to the model as an error ToolMessage
-    )
-
-
-def _tools(run: _Run) -> dict[str, BaseTool]:
-    return {t.name: _tool(run, t.name, t.description, t.parameters) for t in TOOLS if t.name != FINAL_ANSWER}
 
 
 # --- nodes ------------------------------------------------------------------------------------
@@ -124,17 +94,9 @@ def _usage(reply: AIMessage) -> Usage:
 def _invoke(ctx: Context, messages: list[AnyMessage]) -> AIMessage:
     if not ctx.is_vendor:
         return ctx.chat.invoke(messages)
-    import anthropic
-
     with llm_call("chat", ctx.model.name, ctx.model.model) as span:
-        try:
+        with claude_errors():
             reply = ctx.chat.invoke(messages)
-        except anthropic.APIStatusError as exc:
-            raise ProviderError(
-                f"claude call failed: {exc.status_code}", transient=_transient(exc.status_code)
-            ) from exc
-        except anthropic.APIError as exc:  # connection errors and timeouts
-            raise ProviderError("claude call failed", transient=True) from exc
         meta, usage = reply.response_metadata, _usage(reply)
         stop_reason = meta.get("stop_reason")
         set_attributes(
@@ -196,17 +158,9 @@ def run_tools(state: AgentState, runtime: Runtime[Context]) -> dict:
         if i >= budget_left:
             results.append(ToolMessage(TOOL_LIMIT, tool_call_id=call_id, name=call["name"], status="error"))
             continue
-        with tool_span(run, call["name"], call_id, call["args"], run.model_calls) as outcome:
-            tool = ctx.tools.get(call["name"])
-            if tool is None:
-                message = ToolMessage(
-                    f"unknown tool {call['name']!r}", tool_call_id=call_id, name=call["name"], status="error"
-                )
-            else:
-                message = tool.invoke(call)
-            outcome.is_error = message.status == "error"
-            outcome.count = 0 if outcome.is_error else int(message.artifact or 0)
-        results.append(message)
+        result = _execute(run, ToolCall(call_id, call["name"], call["args"]), run.model_calls)
+        status = "error" if result.is_error else "success"
+        results.append(ToolMessage(result.content, tool_call_id=call_id, name=call["name"], status=status))
     if run.model_calls == settings.AGENT_MAX_STEPS - 1:
         results.append(HumanMessage(LAST_STEP))
     return {"messages": results}
@@ -272,7 +226,7 @@ def run_graph(owner, question: str, document_ids: list[int] | None, model: Agent
     started = time.monotonic()
     run = _Run(owner=owner, document_ids=document_ids or None)
     chat, is_vendor = chat_model(model, SYSTEM_PROMPT, question, TOOLS)
-    ctx = Context(run=run, model=model, chat=chat, is_vendor=is_vendor, tools=_tools(run), started=started)
+    ctx = Context(run=run, model=model, chat=chat, is_vendor=is_vendor, started=started)
     status: str = AgentRun.Status.STEP_LIMIT
     answer, cited = STEP_LIMIT_ANSWER, []
     error: ProviderError | None = None
