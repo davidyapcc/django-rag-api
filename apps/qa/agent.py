@@ -38,6 +38,7 @@ from .services import NO_ANSWER, DocumentNotReadyError, retrieve
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "document-research"
+RUNTIMES = tuple(AgentRun.Runtime.values)
 
 SYSTEM_PROMPT = """You are a research assistant. You answer questions using only the user's uploaded
 documents, which you reach through tools.
@@ -59,6 +60,9 @@ KEYWORD_ONLY = (
     "Semantic search is unavailable, so these are keyword matches only: search with the exact words."
 )
 STEP_LIMIT_ANSWER = "I couldn't finish researching this within the step limit. Try a narrower question."
+BUDGET_ANSWER = "The demo budget ran out before I could finish."
+TOOL_LIMIT = "tool call limit reached; answer now"
+INVALID_FINAL = "invalid final_answer arguments"
 
 
 def _nullable(schema: dict) -> dict:
@@ -320,6 +324,8 @@ def _stored_arguments(arguments: dict) -> dict:
 
 
 def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
+    """Validate and run one tool call for this run's Owner, inside its `execute_tool` span, and
+    record the Step. Both runtimes run their tools through here."""
     started = time.monotonic()
     with stage(
         f"execute_tool {call.name}",
@@ -358,10 +364,17 @@ def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
     return result
 
 
-def run_agent(owner, question: str, document_ids: list[int] | None = None) -> AgentRun:
-    """Research and answer a question with the configured agent model. Raises BudgetExceededError
-    before anything is spent if no budget is left; a later budget stop or provider failure is
-    saved on the AgentRun (provider failures are then re-raised)."""
+def run_agent(
+    owner, question: str, document_ids: list[int] | None = None, runtime: str | None = None
+) -> AgentRun:
+    """Research and answer a question with the configured agent model, on the hand-written loop
+    (`loop`) or the LangGraph graph (`langgraph`, apps/qa/langgraph_agent.py); AGENT_RUNTIME picks
+    when `runtime` is None. Raises BudgetExceededError before anything is spent if no budget is
+    left; a later budget stop or provider failure is saved on the AgentRun (provider failures are
+    then re-raised)."""
+    runtime = runtime or settings.AGENT_RUNTIME
+    if runtime not in RUNTIMES:
+        raise ValueError(f"unknown agent runtime: {runtime}")
     if (
         document_ids
         and Document.objects.filter(owner=owner, pk__in=document_ids)
@@ -377,9 +390,15 @@ def run_agent(owner, question: str, document_ids: list[int] | None = None) -> Ag
         gen_ai__agent__name=AGENT_NAME,
         gen_ai__provider__name=model.name,
         gen_ai__request__model=model.model,
+        agent__runtime=runtime,
         owner__id=owner.pk,
     ) as span:
-        agent_run = _run_agent(owner, question, document_ids, model)
+        if runtime == "langgraph":
+            from .langgraph_agent import run_graph  # imports LangChain only when it is used
+
+            agent_run = run_graph(owner, question, document_ids, model)
+        else:
+            agent_run = _run_agent(owner, question, document_ids, model)
         set_attributes(
             span,
             agent_run__id=agent_run.pk,
@@ -433,9 +452,7 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
                 try:
                     args = _FinalArgs.model_validate(final.arguments)
                 except ValidationError:
-                    session.add_tool_results(
-                        [ToolResult(c.id, "invalid final_answer arguments", True) for c in turn.tool_calls]
-                    )
+                    session.add_tool_results([ToolResult(c.id, INVALID_FINAL, True) for c in turn.tool_calls])
                     continue
                 status, answer, cited = AgentRun.Status.ANSWERED, args.answer, args.cited_chunk_ids
                 break
@@ -455,17 +472,33 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
             results = []
             for i, call in enumerate(turn.tool_calls):
                 if i >= budget_left:
-                    results.append(ToolResult(call.id, "tool call limit reached; answer now", is_error=True))
+                    results.append(ToolResult(call.id, TOOL_LIMIT, is_error=True))
                     continue
                 results.append(_execute(run, call, run.model_calls))
             session.add_tool_results(results)
             if run.model_calls == settings.AGENT_MAX_STEPS - 1:
                 session.add_reminder(LAST_STEP)
     except _Stop as stop:
-        status, answer, cited = stop.status, "The demo budget ran out before I could finish.", []
+        status, answer, cited = stop.status, BUDGET_ANSWER, []
     except ProviderError as exc:
         status, answer, cited, error = AgentRun.Status.FAILED, "", [], exc
 
+    return finish(owner, question, run, model, "loop", status, answer, cited, started, error)
+
+
+def finish(
+    owner,
+    question: str,
+    run: _Run,
+    model: AgentModel,
+    runtime: str,
+    status: str,
+    answer: str,
+    cited: list[int],
+    started: float,
+    error: ProviderError | None = None,
+) -> AgentRun:
+    """Save the AgentRun with its spend and Citations, then re-raise a provider failure."""
     # Never trust the model's citations: keep only Chunks a tool actually showed it.
     cited_ids = [cid for cid in dict.fromkeys(cited) if cid in run.seen]
     agent_run = AgentRun.objects.create(
@@ -473,6 +506,7 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
         question=question,
         answer=answer,
         status=status,
+        runtime=runtime,
         seen_chunk_ids=list(run.seen),
         steps=run.steps,
         provider=model.name,
@@ -486,8 +520,9 @@ def _run_agent(owner, question: str, document_ids: list[int] | None, model: Agen
     )
     agent_run.cited_chunks.set(Chunk.objects.filter(owner=owner, pk__in=cited_ids))
     logger.info(
-        "agent run=%s status=%s model_calls=%d tool_calls=%d tool_errors=%d cited=%d cost_usd=%s",
+        "agent run=%s runtime=%s status=%s model_calls=%d tool_calls=%d tool_errors=%d cited=%d cost_usd=%s",
         agent_run.pk,
+        runtime,
         status,
         run.model_calls,
         len(run.steps),

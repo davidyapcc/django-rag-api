@@ -1,4 +1,7 @@
-"""The research agent: API, loop guards, tool isolation, citations, budget and tracing."""
+"""The research agent: API, loop guards, tool isolation, citations, budget and tracing.
+
+Every test that runs the agent runs twice, once on the hand-written loop and once on the LangGraph
+graph (ADR 0009): both runtimes must keep the same guarantees, step for step."""
 
 from collections.abc import Callable
 from decimal import Decimal
@@ -11,7 +14,7 @@ from apps.core import budget
 from apps.documents.models import Chunk, Document
 from apps.documents.services import Upload, ingest
 from apps.qa import agent as agent_module
-from apps.qa.agent import calculate, run_agent
+from apps.qa.agent import RUNTIMES, calculate, run_agent
 from apps.qa.management.commands import run_agent_eval as cmd
 from apps.qa.models import AgentRun
 from evals.agent_runner import run_agent_eval
@@ -23,6 +26,21 @@ from .conftest import COFFEE
 from .test_tracing import _all_span_text, _by_name
 
 pytestmark = pytest.mark.django_db
+
+# Pure functions: nothing to compare between runtimes.
+_RUNTIME_FREE = {"test_calculate", "test_calculate_rejects", "test_fake_splits_multi_part_questions"}
+
+
+def pytest_generate_tests(metafunc):
+    if metafunc.function.__name__ not in _RUNTIME_FREE:
+        metafunc.parametrize("runtime", RUNTIMES, indirect=True)
+
+
+@pytest.fixture(autouse=True)
+def runtime(request, settings):
+    settings.AGENT_RUNTIME = getattr(request, "param", "loop")
+    return settings.AGENT_RUNTIME
+
 
 QUESTION = "What grind does a French press need? And what water temperature should I use?"
 
@@ -102,11 +120,12 @@ def other_doc(other_user):
 # --- API -------------------------------------------------------------------------------------
 
 
-def test_api_runs_the_agent_and_returns_steps_and_citations(auth_api, uploaded):
+def test_api_runs_the_agent_and_returns_steps_and_citations(auth_api, uploaded, runtime):
     resp = auth_api.post("/api/v1/agent/runs/", {"question": QUESTION}, format="json")
     assert resp.status_code == 201, resp.content
     body = resp.json()
     assert body["status"] == "answered"
+    assert body["runtime"] == runtime
     assert "coarse" in body["answer"] and "90" in body["answer"]
     assert [s["tool"] for s in body["steps"]] == ["search_documents", "search_documents"]
     assert body["citations"] and all(c["document_title"] == "coffee.md" for c in body["citations"])
@@ -116,6 +135,20 @@ def test_api_runs_the_agent_and_returns_steps_and_citations(auth_api, uploaded):
     listed = auth_api.get("/api/v1/agent/runs/").json()
     assert [r["id"] for r in listed["results"]] == [body["id"]]
     assert auth_api.get(f"/api/v1/agent/runs/{body['id']}/").status_code == 200
+
+
+def test_api_request_picks_the_runtime(auth_api, uploaded, runtime):
+    other = next(r for r in RUNTIMES if r != runtime)
+    resp = auth_api.post("/api/v1/agent/runs/", {"question": QUESTION, "runtime": other}, format="json")
+    assert resp.status_code == 201, resp.content
+    assert resp.json()["runtime"] == other
+    bad = auth_api.post("/api/v1/agent/runs/", {"question": QUESTION, "runtime": "crewai"}, format="json")
+    assert bad.status_code == 400
+
+
+def test_unknown_runtime_is_refused(user):
+    with pytest.raises(ValueError, match="unknown agent runtime"):
+        run_agent(user, "q", runtime="crewai")
 
 
 def test_api_requires_auth(api):
@@ -389,6 +422,23 @@ def test_budget_running_out_before_a_search_stops_the_run(user, coffee_doc, scri
     assert run.steps == []  # the search never ran
 
 
+def test_budget_running_out_before_a_model_call_stops_the_run(user, scripted, paid, monkeypatch):
+    calls = {"n": 0}
+    real = budget.ensure_available
+
+    def ensure(owner):
+        calls["n"] += 1
+        if calls["n"] > 1:  # the check in run_agent passes; the one before model call 2 fails
+            raise budget.BudgetExceededError("spent")
+        real(owner)
+
+    monkeypatch.setattr(budget, "ensure_available", ensure)
+    model = scripted(turn(call("calculate", expression="1 + 1")), turn(final("2", [])))
+    run = run_agent(user, "q")
+    assert (run.status, run.model_calls, len(run.steps)) == (AgentRun.Status.BUDGET, 1, 1)
+    assert model.session.calls == 1
+
+
 def test_every_call_is_recorded_against_the_budget(user, coffee_doc, scripted, paid):
     before = budget.spent_today_by(user)
     scripted(turn(search("coarse")), turn(final("x", [])))
@@ -466,13 +516,25 @@ def test_agent_eval_meets_thresholds():
         assert summary[metric] <= ceiling, (metric, summary)
 
 
-def test_agent_eval_command(capsys):
+def test_agent_eval_command(capsys, runtime):
     call_command("run_agent_eval", "--verbose-cases")
     out = capsys.readouterr().out
     assert "agent eval passed" in out and "tools: search_documents" in out
+    assert f'"agent_runtime": "{runtime}"' in out
+
+
+def test_agent_eval_command_compares_both_runtimes(capsys):
+    call_command("run_agent_eval", "--runtime", "both")
+    out = capsys.readouterr().out
+    assert "| metric | loop | langgraph |" in out
+    # Same fake model, same tools, same guards: the offline scores must match exactly.
+    rows = [line for line in out.splitlines() if line.startswith("| ") and "latency" not in line]
+    for row in rows[1:]:
+        _, metric, loop, graph, _ = (cell.strip() for cell in row.split("|"))
+        assert loop == graph, metric
 
 
 def test_agent_eval_command_fails_on_regression(monkeypatch):
     monkeypatch.setitem(cmd.MAX_THRESHOLDS, "tool_error_rate", -1)
-    with pytest.raises(CommandError):
-        call_command("run_agent_eval")
+    with pytest.raises(CommandError, match="langgraph"):
+        call_command("run_agent_eval", "--runtime", "both")

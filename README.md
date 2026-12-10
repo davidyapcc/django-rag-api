@@ -2,7 +2,7 @@
 
 A small, production-shaped **document Q&A API**. Upload documents, then ask questions and get answers grounded in those documents, with citations back to the exact chunks used.
 
-Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github.com/pgvector/pgvector), the OpenAI and Claude APIs and an HTMX web UI.
+Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github.com/pgvector/pgvector), the OpenAI and Claude APIs, LangGraph/LangChain (a second agent runtime, compared against a hand-written one) and an HTMX web UI.
 
 **Live demo:** [django-rag-api.onrender.com](https://django-rag-api.onrender.com/) (click "Try it as a guest"; free hosting, so the first load after an idle spell takes about 30 seconds).
 
@@ -17,6 +17,7 @@ Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github
 - **Ask:** **hybrid retrieval** for that user only: a chunk is a candidate if it is near the question's embedding **or** contains most of the question's terms (so exact names, codes and ids that embeddings miss still match), and reciprocal rank fusion orders the candidates. The LLM then answers using **structured output** (`answer` + `cited_chunk_ids`). Citations are checked against the retrieved set, so a hallucinated id never reaches the client.
 - **Follow-ups:** a question can name one of the Owner's earlier Queries as its predecessor ("and the notice period?"). One extra model call rewrites it into a standalone question from the last 3 Queries in the chain (questions and answers, fenced as data), then retrieval and answering run unchanged on that question. Earlier answers never reach the answering model, so every answer still rests only on Chunks retrieved for it. The rewrite's tokens and cost count toward the Query, the Demo budget and the Allowance. See [ADR 0005](docs/adr/0005-follow-ups-rewrite-the-question.md).
 - **Research agent:** for multi-part questions, `POST /api/v1/agent/runs/` hands the model tools instead of one retrieval: `search_documents` (the same hybrid search), `read_chunks`, `list_documents`, `calculate` and `final_answer`. The model plans its own searches across several steps (Claude Haiku 5.5 by default, or the offline fake). The loop is hand-written so the service's rules hold inside it: tools are bound to the Owner, every model call and embedding goes through the Demo budget and Allowance, only Chunks a tool showed the model can be cited, a search falls back to keyword matching when the embedding call fails, and runs stop at 6 model calls, 12 tool calls or 30 seconds. Each Agent run records its tool calls, Citations, tokens and cost. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
+- **Two agent runtimes:** the same agent also runs as a LangGraph state graph on LangChain's `ChatAnthropic`, sharing the prompt, tool schemas, tools and guards with the hand-written loop. `AGENT_RUNTIME` picks the default (`loop`), a request can pick either, and the agent eval runs on both. See [Agent runtimes compared](#agent-runtimes-compared) and [ADR 0009](docs/adr/0009-langgraph-runtime-beside-the-hand-written-loop.md).
 - **Cost and usage logging:** every Query and Agent run records input/output/embedding tokens, USD cost and latency. `GET /queries/usage/` totals both.
 - **Tracing (optional):** OpenTelemetry spans for each request, each pipeline stage (extract, chunk, embed, store; rewrite for a Follow-up, embed, retrieve, answer), each Agent run (`invoke_agent`, one `agent.step` per model call, one `execute_tool` per tool call), every database query, and every OpenAI and Claude call (named and attributed per the GenAI semantic conventions: model, tokens, finish reason). Spans carry tokens, cost and distances, SQL with placeholders only, and never question, answer or document text, or titles. Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 - **Error tracking (optional):** Sentry captures unhandled errors and logged exceptions with stack traces, tagged with the OpenTelemetry trace id so an error links to its trace. Events are scrubbed to the same rule as spans: exception messages, log arguments, request bodies, query strings and local variables never leave the service. Off unless `SENTRY_DSN` is set.
@@ -40,7 +41,7 @@ flowchart LR
     QA -->|vector OR full-text, RRF, owner-scoped| DB
     QA -->|structured answer + citations| P
     QA --> LOG[(Query log<br/>tokens, cost, latency)]
-    API --> AG[Agent loop]
+    API --> AG[Agent: hand-written loop<br/>or LangGraph graph]
     AG -->|tool calls| M[(Agent model<br/>Claude or Fake)]
     AG -->|search_documents, read_chunks: owner-scoped| DB
     AG --> RUNS[(Agent runs<br/>steps, citations, cost)]
@@ -53,7 +54,9 @@ flowchart LR
 | Guests, the Demo budget and Allowances | `apps/accounts/services.py`, `apps/core/budget.py` |
 | Business logic (ingest, retrieve, answer) | `apps/documents/services.py`, `apps/qa/services.py` |
 | Research agent: tools, loop, guards | `apps/qa/agent.py` |
+| The same agent as a LangGraph graph | `apps/qa/langgraph_agent.py` |
 | Agent models: Claude and Fake tool-calling adapters | `rag/agent_models.py` |
+| LangChain chat models: `ChatAnthropic` and the session adapter | `rag/langchain_models.py` |
 | Push-queue task backend & QStash signature checks | `apps/documents/qstash.py` |
 | Provider interface + OpenAI and Fake implementations | `rag/providers.py` |
 | Chunking, extraction, pricing, pipeline spans | `rag/` |
@@ -83,7 +86,7 @@ Interactive docs are at `/api/docs/` (OpenAPI 3 via drf-spectacular).
 | POST | `/api/v1/ask/` | `{"question": "...", "document_ids": [..], "top_k": 5, "predecessor": 12}` (`predecessor` optional: makes it a Follow-up, 404 if it isn't your Query; `409` if `document_ids` includes a non-ready Document) |
 | GET | `/api/v1/queries/` | Query history with citations and cost |
 | GET | `/api/v1/queries/usage/` | Token and cost totals (Queries and Agent runs) |
-| POST | `/api/v1/agent/runs/` | `{"question": "...", "document_ids": [..]}`: the research agent answers (`201` with `status`, `answer`, `citations`, `steps`, tokens, cost; `429` when the budget is spent, `502` if the model fails) |
+| POST | `/api/v1/agent/runs/` | `{"question": "...", "document_ids": [..], "runtime": "loop" or "langgraph"}`: the research agent answers (`201` with `status`, `runtime`, `answer`, `citations`, `steps`, tokens, cost; `429` when the budget is spent, `502` if the model fails) |
 | GET | `/api/v1/agent/runs/`, `/api/v1/agent/runs/{id}/` | Your Agent runs |
 | GET | `/api/v1/health/` | Liveness + DB check |
 
@@ -171,7 +174,66 @@ CI runs it with the offline provider, so a change to chunking, retrieval or the 
 | `tool_error_rate` | tool calls with bad arguments, unknown tools or ids | ≤ 0.10 |
 | `expected_tool_rate` | runs that used the tool a case needs (e.g. `calculate`) | reported |
 
-It also reports mean model and tool calls per run, p95 latency and cost. CI runs it on the fake agent, which checks the loop, tools and scoring end to end; the fake can't do arithmetic, so it misses the calculation case by design. To measure Claude, run `AGENT_PROVIDER=anthropic ANTHROPIC_API_KEY=... uv run python manage.py run_agent_eval --verbose-cases` (with `LLM_PROVIDER=openai` for real embeddings, or `fake` to need only the Claude key); on Haiku 5.5 a full run costs a cent or two.
+It also reports mean model and tool calls per run, p95 latency and cost. `--runtime loop|langgraph|both` picks the runtime (default `AGENT_RUNTIME`); `both` gates each and prints them side by side. CI runs it on both runtimes with the fake agent, which checks the loop, tools and scoring end to end; the fake can't do arithmetic, so it misses the calculation case by design. To measure Claude, run `AGENT_PROVIDER=anthropic ANTHROPIC_API_KEY=... uv run python manage.py run_agent_eval --runtime both --verbose-cases` (with `LLM_PROVIDER=openai` for real embeddings, or `fake` to need only the Claude key); on Haiku 5.5 a full run costs a cent or two.
+
+## Agent runtimes compared
+
+The research agent has two implementations: a hand-written tool loop (`apps/qa/agent.py`, [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md)) and a LangGraph state graph (`apps/qa/langgraph_agent.py`, [ADR 0009](docs/adr/0009-langgraph-runtime-beside-the-hand-written-loop.md)). They differ only in orchestration. Both send the same system prompt and the same strict tool schemas, run the same Owner-bound tool functions, check the Demo budget and Allowance before every model call and embedding, keep only Citations of Chunks a tool showed the model, and stop at the same step, tool-call and time limits. Every behaviour test in `tests/test_agent.py` runs against both.
+
+```mermaid
+flowchart LR
+    S([start]) -->|within limits| A[agent<br/>one model call]
+    A -->|tool calls| T[tools<br/>run in order]
+    A -->|no tool call| R[remind once]
+    A -->|invalid final_answer| X[reject_answer]
+    A -->|valid final_answer, or last step| E([end])
+    T -->|within limits| A
+    R --> A
+    X --> A
+    T -->|step or time limit| E
+```
+
+How each guarantee is implemented:
+
+| Guarantee | Hand-written loop | LangGraph |
+| --- | --- | --- |
+| Step and time limits | `while` condition | conditional edge before every `agent` call |
+| Budget before each call, charge after | inside the loop | inside the `agent` node; a search checks it in the shared tool |
+| Tool-call limit, last-step warning | inside the loop | inside the `tools` node |
+| Remind once if the model stops without `final_answer` | inside the loop | `remind` node plus a `reminded` flag in graph state |
+| Tools bound to the Owner | `_Run` methods | the same `_Run` methods, called from the `tools` node |
+| Claude call | Anthropic SDK, own transcript | `ChatAnthropic` on the same SDK client, LangChain messages |
+| Per-run state | local variables | graph runtime context; the compiled graph is shared |
+| Telemetry carries no content | OpenTelemetry spans only | the same spans, with LangSmith forced off and Sentry's LangChain integration off |
+
+Eval results on the same 9-case golden set:
+
+| Metric | Loop, fake model | LangGraph, fake model | Loop, Claude Haiku 5.5 | LangGraph, Claude Haiku 5.5 |
+| --- | --- | --- | --- | --- |
+| answer_keyword_rate | 0.857 | 0.857 | 1.0 | 1.0 |
+| source_recall | 1.0 | 1.0 | 1.0 | 1.0 |
+| citation_precision | 1.0 | 1.0 | 1.0 | 1.0 |
+| citation_recall | 1.0 | 1.0 | 1.0 | 1.0 |
+| abstain_rate | 1.0 | 1.0 | 1.0 | 1.0 |
+| completion_rate | 1.0 | 1.0 | 1.0 | 1.0 |
+| tool_error_rate | 0.0 | 0.0 | 0.0 | 0.0 |
+| expected_tool_rate | 0.0 | 0.0 | 1.0 | 1.0 |
+| mean_model_calls | 2.0 | 2.0 | 2.56 | 2.44 |
+| mean_tool_calls | 1.56 | 1.56 | 2.33 | 2.33 |
+| p95_latency_ms | 19 | 35 | 8387 | 8815 |
+| cost_usd (9 runs) | 0.000462 | 0.000462 | 0.006241 | 0.00605 |
+
+The fake model runs identical scripts through both runtimes, so its scores must match exactly (a test checks this); its latency difference is the framework's own overhead, about 15 ms a run. The Claude columns come from one live run of each on 2026-12-10, with `LLM_PROVIDER=fake` (keyword retrieval), so they measure the agent, not the embeddings. Both runtimes scored 1.0 on every quality metric, made no tool errors and used `calculate` for the arithmetic case, at about USD 0.0007 a run. The small gaps in model calls, latency and cost come from Claude's own choices (on the Venus question the loop's run took 4 model calls and the graph's 3), not the framework: 9 cases is too few to tell the runtimes apart.
+
+What we learned:
+
+- **The prebuilt agent didn't fit Django.** `create_agent` and LangGraph's `ToolNode` run parallel tool calls on a thread pool, and a Django database connection belongs to one thread, so the tools would query outside the request's transaction. The graph is built by hand, with a `tools` node that runs calls in order in the calling thread.
+- **Structured output was the wrong tool for the final answer.** LangChain's `ToolStrategy` forces tool use, which Claude Opus 5.5 and Sonnet 5.5 reject and which turns thinking off on Haiku 5.5. `final_answer` stays a plain tool, and the graph routes on it.
+- **One flag was silently dropped.** `bind_tools(strict=True)` passes tools that are already in Anthropic's format through unchanged, without `strict`. A test that checks the request `ChatAnthropic` sends caught it.
+- **LangSmith tracing turns on from environment variables** and would send prompts and document text to a third party, so runs force it off.
+- **Sentry turned on a LangChain integration by itself** once the package was installed, and reported handled stops (a budget stop, a Claude outage) as unhandled errors. Sentry's auto-enabling integrations are now off.
+- **What the framework costs:** 21 more packages, about three times the orchestration code (about 180 lines against 65), and about 15 ms a run.
+- **What it would buy:** checkpoints to pause and resume a run, human approval between steps, streaming each step, sub-agents as sub-graphs, and a graph you can draw. None is needed yet, so the hand-written loop stays the default.
 
 ## Deploy (free tier: Render + Neon)
 
@@ -217,6 +279,7 @@ CI runs this on every PR: `helm lint`, kubeconform against the Kubernetes schema
 - **`owner` denormalised onto `Chunk`.** Retrieval filters by owner without a join, and tenant isolation is enforced in the one query that matters. A composite foreign key to `Document(id, owner)` stops the copy from drifting from its document's owner.
 - **Async ingestion through a push queue (QStash) with a 2 MB size cap.** Uploads validate and extract text inside the request, store the Document as `pending`, and enqueue chunking and embedding via Django's tasks framework. Production uses Upstash QStash so callbacks run over signed HTTP on the existing free web service with retries and no worker or broker; tests, CI, the eval and local dev use `ImmediateBackend` offline. Each callback is still one HTTP request, so the 2 MB upload cap stays. See [ADR 0006](docs/adr/0006-async-ingestion-through-a-push-queue.md).
 - **A hand-written agent loop, not a framework.** The service's guarantees (Owner-bound tools, budget checks on every call, citations limited to what a tool returned, step limits, content-free spans) live in the loop, where a framework would hide them behind callbacks. Vendor adapters keep each model's transcript in its own shape. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
+- **A LangGraph runtime beside it, for comparison.** The same agent runs as a LangGraph graph with the same tools, guards and eval, so the framework's cost and benefit are measured rather than assumed. See [Agent runtimes compared](#agent-runtimes-compared) and [ADR 0009](docs/adr/0009-langgraph-runtime-beside-the-hand-written-loop.md).
 - **Provider interface.** OpenAI and the fake provider implement the same three methods (`embed`, `answer`, `rewrite`). Swapping to another vendor is one class plus one setting. Each provider owns its relevance cut-off because embedding models differ in scale.
 - **Structured output plus server-side citation validation.** JSON-schema output removes brittle parsing, and filtering cited ids against what was actually retrieved means the API never returns a citation it can't back up.
 - **Spend tracked per day, in ledgers.** The Demo budget reads a `DailySpend` ledger and each Owner's Allowance an `OwnerDailySpend` ledger, rather than summing Queries and Documents, so deleting a Guest or a Document never hands budget back.

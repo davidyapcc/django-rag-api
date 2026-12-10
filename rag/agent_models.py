@@ -12,6 +12,8 @@ matters for Claude: its thinking blocks must go back to the API unchanged.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -183,20 +185,41 @@ def _transient(status_code: int) -> bool:
 _UNUSABLE_STOPS = {"refusal": "model declined the request", "max_tokens": "model hit the output limit"}
 
 
+def anthropic_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
+    """The tool definitions Claude gets on both runtimes. `strict` is set in each dict:
+    ChatAnthropic's `bind_tools(strict=True)` passes tools already in Anthropic's format through
+    unchanged, so the flag would be silently dropped."""
+    return [
+        {"name": t.name, "description": t.description, "input_schema": t.parameters, "strict": True}
+        for t in tools
+    ]
+
+
+@contextmanager
+def claude_errors() -> Iterator[None]:
+    """Anthropic SDK errors as ProviderErrors, so a Claude call fails the same way on both runtimes."""
+    import anthropic
+
+    try:
+        yield
+    except anthropic.APIStatusError as exc:
+        raise ProviderError(
+            f"claude call failed: {exc.status_code}", transient=_transient(exc.status_code)
+        ) from exc
+    except anthropic.APIError as exc:  # connection errors and timeouts
+        raise ProviderError("claude call failed", transient=True) from exc
+
+
 class _AnthropicSession:
     def __init__(self, model: AnthropicAgentModel, system: str, question: str, tools: list[ToolSpec]) -> None:
         self.m = model
         self.system = system
-        self.tools: list[ToolParam] = [
-            {"name": t.name, "description": t.description, "input_schema": t.parameters, "strict": True}
-            for t in tools
-        ]
+        self.tools = cast("list[ToolParam]", anthropic_tools(tools))
         self.messages: list[MessageParam] = [{"role": "user", "content": question}]
 
     def step(self) -> AgentTurn:
-        anthropic = self.m.sdk
         with llm_call("chat", self.m.name, self.m.model) as span:
-            try:
+            with claude_errors():
                 resp = self.m.client.messages.create(
                     model=self.m.model,
                     max_tokens=settings.AGENT_MAX_OUTPUT_TOKENS,
@@ -206,12 +229,6 @@ class _AnthropicSession:
                     output_config={"effort": cast(Any, self.m.effort)},
                     messages=self.messages,
                 )
-            except anthropic.APIStatusError as exc:
-                raise ProviderError(
-                    f"claude call failed: {exc.status_code}", transient=_transient(exc.status_code)
-                ) from exc
-            except anthropic.APIError as exc:  # connection errors and timeouts
-                raise ProviderError("claude call failed", transient=True) from exc
             usage = resp.usage
             # input_tokens excludes cache reads and writes; count them so cost is never understated.
             input_tokens = (
@@ -271,7 +288,6 @@ class AnthropicAgentModel:
 
         if not settings.ANTHROPIC_API_KEY:
             raise ProviderError("ANTHROPIC_API_KEY is not set", transient=False)
-        self.sdk = anthropic
         self.client = anthropic.Anthropic(
             api_key=settings.ANTHROPIC_API_KEY,
             timeout=60,

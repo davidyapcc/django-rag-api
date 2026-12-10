@@ -28,6 +28,9 @@ def configure(transport: Transport | None = None) -> bool:
         dsn=dsn,
         transport=transport,
         integrations=[DjangoIntegration()],
+        # Sentry turns on an integration for every library it finds installed. Its LangChain one
+        # reports handled stops (a budget stop, a provider error) as unhandled errors.
+        auto_enabling_integrations=False,
         environment=os.environ.get("SENTRY_ENVIRONMENT", "production"),
         # Render sets RENDER_GIT_COMMIT, so each deploy is its own release with no extra config.
         release=os.environ.get("SENTRY_RELEASE") or os.environ.get("RENDER_GIT_COMMIT"),

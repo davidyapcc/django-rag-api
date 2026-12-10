@@ -95,8 +95,9 @@ class AgentEvalReport:
         }
 
 
-def run_agent_eval(rollback: bool = True) -> AgentEvalReport:
+def run_agent_eval(rollback: bool = True, runtime: str | None = None) -> AgentEvalReport:
     """Ingest the corpus for a throwaway user, run the agent on every golden question, score it.
+    `runtime` picks the hand-written loop or the LangGraph graph (default AGENT_RUNTIME).
     Runs in a transaction that is rolled back, so it leaves no data behind."""
     golden = json.loads(GOLDEN_PATH.read_text())
     report = AgentEvalReport()
@@ -108,7 +109,7 @@ def run_agent_eval(rollback: bool = True) -> AgentEvalReport:
             for path in sorted(CORPUS_DIR.glob("*.md"))
         }
         for case in golden:
-            run = run_agent(user, case["question"])
+            run = run_agent(user, case["question"], runtime=runtime)
             report.cost_usd += float(run.cost_usd)
             report.cases.append(_score(case, run, doc_ids))
         if rollback:

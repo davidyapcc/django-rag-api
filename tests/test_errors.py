@@ -6,6 +6,10 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from sentry_sdk.transport import Transport
 
 import apps.core.errors as errors
+from apps.core import budget
+from apps.qa import agent as agent_module
+from apps.qa.agent import RUNTIMES, run_agent
+from apps.qa.models import AgentRun
 from rag import providers
 
 SECRET = "zanzibar-glockenspiel"  # stands in for question, chunk and title text
@@ -103,3 +107,25 @@ def test_breadcrumbs_drop_arguments(sentry, auth_api):
     assert exc_event["breadcrumbs"]["values"], "breadcrumbs are kept"
     assert msg_event["message"] == errors.SCRUBBED
     assert SECRET not in json.dumps(sentry.events)
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+def test_agent_budget_stop_does_not_reach_sentry(sentry, user, monkeypatch, runtime):
+    """A budget stop is a handled outcome on both runtimes. Sentry's LangChain integration, which
+    turns itself on once LangChain is installed, would report it as an unhandled error."""
+    from tests.test_agent import ScriptedModel, final, search, turn
+
+    checks = []
+
+    def ensure(owner):
+        checks.append(owner)
+        if len(checks) > 1:  # run_agent's own check passes; the search's check finds it spent
+            raise budget.BudgetExceededError("spent")
+
+    monkeypatch.setattr(budget, "ensure_available", ensure)
+    model = ScriptedModel(turn(search(SECRET)), turn(final("x", [])))
+    monkeypatch.setattr(agent_module, "get_agent_model", lambda: model)
+    run = run_agent(user, f"Where is {SECRET}?", runtime=runtime)
+    assert run.status == AgentRun.Status.BUDGET
+    sentry_sdk.flush()
+    assert sentry.events == []
