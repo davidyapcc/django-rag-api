@@ -170,8 +170,9 @@ def test_agent_provider_setting_selects_the_model(settings, name, cls):
     assert isinstance(get_agent_model(), cls)
 
 
-def test_unknown_agent_provider(settings):
+def test_unknown_agent_provider(settings, caplog):
     settings.AGENT_PROVIDER = "nope"
     agent_models._build.cache_clear()
     with pytest.raises(ProviderError):
         get_agent_model()
+    assert "agent model setup failed: unknown AGENT_PROVIDER: nope" in caplog.text

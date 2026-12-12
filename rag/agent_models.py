@@ -321,4 +321,9 @@ def _build(name: str) -> AgentModel:
 
 
 def get_agent_model() -> AgentModel:
-    return _build(settings.AGENT_PROVIDER)
+    try:
+        return _build(settings.AGENT_PROVIDER)
+    except ProviderError as exc:
+        # As in rag.providers.get_provider: the message names a setting and holds no content.
+        logger.error("agent model setup failed: %s", exc)
+        raise

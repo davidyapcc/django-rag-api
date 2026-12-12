@@ -463,3 +463,21 @@ def test_openai_unusable_chat_output_is_logged_without_content(
         openai_provider.answer("secret question", [])
     assert f"openai chat failed error={reason}" in caplog.text
     assert "secret" not in caplog.text
+
+
+def test_openai_empty_rewrite_is_logged_without_content(openai_provider, caplog):
+    openai_provider.client.chat.completions.create.return_value = _chat_response('{"question": " "}')
+    with pytest.raises(ProviderError):
+        openai_provider.rewrite("secret follow", [EarlierQuery("secret q", "secret a")])
+    assert "openai chat failed error=empty_question" in caplog.text
+    assert "secret" not in caplog.text
+
+
+def test_provider_setup_failure_is_logged(settings, caplog):
+    """A missing key fails every request with the same message to the user, so the log names it."""
+    settings.EMBEDDING_PROVIDER = "cloudflare"
+    settings.CLOUDFLARE_ACCOUNT_ID = settings.CLOUDFLARE_API_TOKEN = ""
+    providers._build.cache_clear()
+    with pytest.raises(ProviderError):
+        get_provider()
+    assert "provider setup failed: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set" in caplog.text

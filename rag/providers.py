@@ -292,6 +292,7 @@ class OpenAIProvider:
         )
         standalone = str(data.get("question", "")).strip()
         if not standalone:
+            logger.warning("%s chat failed error=empty_question", self.name)
             raise ProviderError("model returned an empty question")
         return RewriteResult(question=standalone, model=model, usage=usage)
 
@@ -378,4 +379,10 @@ def _build(name: str, embedder: str = "") -> LLMProvider:
 
 
 def get_provider() -> LLMProvider:
-    return _build(settings.LLM_PROVIDER, settings.EMBEDDING_PROVIDER)
+    try:
+        return _build(settings.LLM_PROVIDER, settings.EMBEDDING_PROVIDER)
+    except ProviderError as exc:
+        # A missing key or a wrong name fails every request, and the views only say "unavailable".
+        # These messages name a setting; they hold no content.
+        logger.error("provider setup failed: %s", exc)
+        raise
