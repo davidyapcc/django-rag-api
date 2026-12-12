@@ -425,3 +425,59 @@ def test_padded_cloudflare_vectors_are_retrieved_by_the_vector_gate(split_provid
     hits = retrieve(user, "zzz", vector, top_k=5, max_distance=split_provider.max_distance)
     assert [h.chunk.document_id for h in hits] == [doc.pk]  # and never the other Owner's copy
     assert hits[0].distance is not None and hits[0].distance < 0.5
+
+
+# A failed answer call says why in the log: the views only tell the user the model is unavailable.
+
+
+def test_openai_chat_failure_logs_status_and_code_but_no_message(openai_provider, caplog):
+    response = MagicMock(status_code=429, headers={})
+    body = {"code": "project_spend_limit_exceeded", "type": "insufficient_quota", "message": "secret text"}
+    openai_provider.client.chat.completions.create.side_effect = openai.APIStatusError(
+        "secret text", response=response, body=body
+    )
+    with pytest.raises(ProviderError):
+        openai_provider.answer("secret text", [ContextChunk(1, "secret text", "secret text")])
+    openai_provider.client.chat.completions.create.side_effect = openai.APIConnectionError(
+        request=MagicMock()
+    )
+    with pytest.raises(ProviderError):
+        openai_provider.rewrite("secret text", [EarlierQuery("secret text", "secret text")])
+    assert (
+        "openai chat failed status=429 code=project_spend_limit_exceeded type=insufficient_quota"
+        in caplog.text
+    )
+    assert "openai chat failed error=APIConnectionError" in caplog.text
+    assert "secret text" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("content", "refusal", "reason"),
+    [(None, "secret refusal", "refusal"), ("secret not json", None, "invalid_json")],
+)
+def test_openai_unusable_chat_output_is_logged_without_content(
+    openai_provider, caplog, content, refusal, reason
+):
+    openai_provider.client.chat.completions.create.return_value = _chat_response(content, refusal=refusal)
+    with pytest.raises(ProviderError):
+        openai_provider.answer("secret question", [])
+    assert f"openai chat failed error={reason}" in caplog.text
+    assert "secret" not in caplog.text
+
+
+def test_openai_empty_rewrite_is_logged_without_content(openai_provider, caplog):
+    openai_provider.client.chat.completions.create.return_value = _chat_response('{"question": " "}')
+    with pytest.raises(ProviderError):
+        openai_provider.rewrite("secret follow", [EarlierQuery("secret q", "secret a")])
+    assert "openai chat failed error=empty_question" in caplog.text
+    assert "secret" not in caplog.text
+
+
+def test_provider_setup_failure_is_logged(settings, caplog):
+    """A missing key fails every request with the same message to the user, so the log names it."""
+    settings.EMBEDDING_PROVIDER = "cloudflare"
+    settings.CLOUDFLARE_ACCOUNT_ID = settings.CLOUDFLARE_API_TOKEN = ""
+    providers._build.cache_clear()
+    with pytest.raises(ProviderError):
+        get_provider()
+    assert "provider setup failed: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set" in caplog.text
