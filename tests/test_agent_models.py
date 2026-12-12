@@ -134,23 +134,26 @@ def test_claude_usable_turn_is_not_marked(claude):
 
 
 @pytest.mark.parametrize(("status_code", "transient"), [(400, False), (401, False), (429, True), (529, True)])
-def test_claude_status_errors(claude, status_code, transient):
+def test_claude_status_errors(claude, status_code, transient, caplog):
     response = httpx.Response(status_code, request=httpx.Request("POST", "https://api.anthropic.com"))
     claude.client.messages.create.side_effect = anthropic.APIStatusError(
-        "error", response=response, body=None
+        "secret text", response=response, body=None
     )
     with pytest.raises(ProviderError) as exc:
-        claude.start("s", "q", TOOLS).step()
+        claude.start("s", "secret text", TOOLS).step()
     assert exc.value.transient is transient
+    assert f"claude call failed status={status_code} error=APIStatusError" in caplog.text
+    assert "secret text" not in caplog.text
 
 
-def test_claude_connection_error_is_transient(claude):
+def test_claude_connection_error_is_transient(claude, caplog):
     claude.client.messages.create.side_effect = anthropic.APIConnectionError(
         request=httpx.Request("POST", "https://api.anthropic.com")
     )
     with pytest.raises(ProviderError) as exc:
         claude.start("s", "q", TOOLS).step()
     assert exc.value.transient is True
+    assert "claude call failed error=APIConnectionError" in caplog.text
 
 
 # --- selection -------------------------------------------------------------------------------

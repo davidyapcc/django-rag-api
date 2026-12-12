@@ -151,6 +151,16 @@ class FakeProvider:
         )
 
 
+def _log_failure(what: str, exc: Exception) -> None:
+    """Log why a vendor call failed. Never the message: it can echo the input."""
+    import openai
+
+    if isinstance(exc, openai.APIStatusError):
+        logger.warning("%s failed status=%s code=%s type=%s", what, exc.status_code, exc.code, exc.type)
+    else:
+        logger.warning("%s failed error=%s", what, type(exc).__name__)
+
+
 def _embed(
     client: openai.OpenAI,
     name: str,
@@ -176,13 +186,10 @@ def _embed(
             # `type`, and `code` varies (insufficient_quota, project_spend_limit_exceeded).
             transient = transient and "insufficient_quota" not in (exc.code, exc.type)
             transient = transient and exc.status_code not in permanent
-            # Never the message: it can echo the input.
-            logger.warning(
-                "%s embedding failed status=%s code=%s type=%s", name, exc.status_code, exc.code, exc.type
-            )
+            _log_failure(f"{name} embedding", exc)
             raise ProviderError(f"embedding failed: {exc}", transient=transient) from exc
         except openai.OpenAIError as exc:
-            logger.warning("%s embedding failed error=%s", name, type(exc).__name__)
+            _log_failure(f"{name} embedding", exc)
             raise ProviderError(f"embedding failed: {exc}", transient=True) from exc
         # A compatible endpoint can leave out `usage` and `index`; the SDK then reports them as None.
         tokens = resp.usage.prompt_tokens if resp.usage else None
@@ -227,6 +234,8 @@ class OpenAIProvider:
                     },
                 )
             except self._openai.OpenAIError as exc:
+                # The views only tell the user the model is unavailable, so the cause goes here.
+                _log_failure(f"{self.name} chat", exc)
                 raise ProviderError(f"chat completion failed: {exc}") from exc
             choice = resp.choices[0]
             set_attributes(
@@ -239,10 +248,12 @@ class OpenAIProvider:
             )
 
         if choice.message.refusal:
+            logger.warning("%s chat failed error=refusal", self.name)
             raise ProviderError("model refused to answer")
         try:
             data = json.loads(choice.message.content or "")
         except json.JSONDecodeError as exc:
+            logger.warning("%s chat failed error=invalid_json", self.name)
             raise ProviderError("model returned invalid JSON") from exc
         usage = resp.usage
         return (

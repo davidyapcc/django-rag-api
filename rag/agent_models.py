@@ -11,6 +11,7 @@ matters for Claude: its thinking blocks must go back to the API unchanged.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,6 +27,8 @@ from .types import ContextChunk, Usage
 
 if TYPE_CHECKING:
     from anthropic.types import MessageParam, ToolParam
+
+logger = logging.getLogger(__name__)
 
 FINAL_ANSWER = "final_answer"
 SEARCH = "search_documents"
@@ -203,10 +206,13 @@ def claude_errors() -> Iterator[None]:
     try:
         yield
     except anthropic.APIStatusError as exc:
+        # Never the message: it can echo the input.
+        logger.warning("claude call failed status=%s error=%s", exc.status_code, type(exc).__name__)
         raise ProviderError(
             f"claude call failed: {exc.status_code}", transient=_transient(exc.status_code)
         ) from exc
     except anthropic.APIError as exc:  # connection errors and timeouts
+        logger.warning("claude call failed error=%s", type(exc).__name__)
         raise ProviderError("claude call failed", transient=True) from exc
 
 
