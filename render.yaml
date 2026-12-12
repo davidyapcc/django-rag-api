@@ -17,6 +17,17 @@ services:
         value: openai
       - key: OPENAI_API_KEY
         sync: false
+      # Embeddings come from Cloudflare Workers AI; OpenAI still writes the /ask answers (ADR 0010).
+      # Set both CLOUDFLARE_* values in the dashboard before this deploys: without them every
+      # upload and question fails. After the switch run `manage.py reembed --all` once.
+      - key: EMBEDDING_PROVIDER
+        value: cloudflare
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false # a token with the Workers AI Read and Edit permissions
+      - key: EMBEDDING_PRICE_PER_MTOK
+        value: "0" # the free daily allocation costs nothing
       - key: AGENT_PROVIDER
         value: anthropic
       - key: ANTHROPIC_API_KEY
