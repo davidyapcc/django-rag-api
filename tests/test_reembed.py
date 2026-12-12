@@ -14,6 +14,7 @@ from apps.documents.services import Upload, ingest
 from apps.qa.services import retrieve
 from rag import providers
 from rag.providers import ProviderError
+from rag.types import EmbeddingResult
 
 pytestmark = pytest.mark.django_db
 
@@ -82,3 +83,30 @@ def test_reembed_skips_an_owner_with_no_budget_left(keyword_only, monkeypatch, s
     call_command("reembed")
     assert "skipped 1" in capsys.readouterr().out
     assert not Chunk.objects.filter(document=keyword_only, embedding__isnull=False).exists()
+
+
+def _vector(chunk):
+    return [float(x) for x in chunk.embedding]
+
+
+def test_reembed_all_replaces_vectors_from_an_earlier_embedding_model(
+    user, keyword_only, monkeypatch, capsys
+):
+    """After a change of embedding model the stored vectors are not comparable with new ones."""
+    embedded = ingest(user, Upload("net.txt", "text/plain", b"Use WPA3 encryption on the router."))
+    old = _vector(Chunk.objects.get(document=embedded))
+    texts_sent = []
+    real = providers.FakeProvider.embed
+
+    def new_model(self, texts):
+        texts_sent.extend(texts)
+        result = real(self, texts)
+        return EmbeddingResult(vectors=[v[::-1] for v in result.vectors], usage=result.usage)
+
+    monkeypatch.setattr(providers.FakeProvider, "embed", new_model)
+    call_command("reembed", all=True)
+
+    assert sorted(texts_sent) == sorted(c.text for c in Chunk.objects.filter(owner=user))
+    assert _vector(Chunk.objects.get(document=embedded)) == old[::-1]
+    assert not Chunk.objects.filter(owner=user, embedding__isnull=True).exists()
+    assert "2 document" in capsys.readouterr().out

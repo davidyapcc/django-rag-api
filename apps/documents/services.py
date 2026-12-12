@@ -219,10 +219,17 @@ def keyword_only_documents():
     )
 
 
-def reembed_document(doc: Document) -> int:
-    """Embed the Chunks `doc` was stored without and return how many. All or nothing: if the
-    provider fails part-way, no Chunk changes (the spend so far is still recorded)."""
-    chunks = list(Chunk.objects.filter(document=doc, owner=doc.owner, embedding__isnull=True))
+def ready_documents():
+    """Every ready Document, any Owner: for the operator's `reembed --all`, not for a request."""
+    return Document.objects.filter(status=Document.Status.READY).select_related("owner")
+
+
+def reembed_document(doc: Document, *, all_chunks: bool = False) -> int:
+    """Embed the Chunks `doc` was stored without (or every Chunk, with `all_chunks`) and return how
+    many. All or nothing: if the provider fails part-way, no Chunk changes (the spend so far is
+    still recorded)."""
+    queryset = Chunk.objects.filter(document=doc, owner=doc.owner)
+    chunks = list(queryset if all_chunks else queryset.filter(embedding__isnull=True))
     budget.ensure_available(doc.owner)
     provider = get_provider()
     vectors: list[list[float]] = []

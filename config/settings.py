@@ -19,6 +19,13 @@ env = environ.Env(
     CHAT_INPUT_PRICE_PER_MTOK=(float, 0.10),
     CHAT_OUTPUT_PRICE_PER_MTOK=(float, 0.50),
     EMBEDDING_PRICE_PER_MTOK=(float, 0.02),
+    # Who embeds: "" (LLM_PROVIDER does) or "cloudflare" (Workers AI; chat stays with LLM_PROVIDER).
+    EMBEDDING_PROVIDER=(str, ""),
+    CLOUDFLARE_ACCOUNT_ID=(str, ""),
+    CLOUDFLARE_API_TOKEN=(str, ""),
+    CLOUDFLARE_EMBEDDING_MODEL=(str, "@cf/baai/bge-m3"),
+    # Relevance cut-off for that model (ADR 0003), measured on the eval corpus (ADR 0010).
+    CLOUDFLARE_MAX_DISTANCE=(float, 0.6),
     # The research agent's tool-calling model: "fake" or "anthropic".
     AGENT_PROVIDER=(str, "fake"),
     AGENT_RUNTIME=(str, "loop"),
@@ -165,7 +172,9 @@ SPECTACULAR_SETTINGS = {
 }
 
 # RAG / LLM
-EMBEDDING_DIM = 1536  # matches text-embedding-3-small; changing it needs a migration
+# Matches text-embedding-3-small; changing it needs a migration. A provider whose model is
+# smaller pads its vectors to this size (ADR 0010).
+EMBEDDING_DIM = 1536
 LLM_PROVIDER = env("LLM_PROVIDER")
 OPENAI_API_KEY = env("OPENAI_API_KEY")
 OPENAI_CHAT_MODEL = env("OPENAI_CHAT_MODEL")
@@ -173,7 +182,12 @@ OPENAI_EMBEDDING_MODEL = env("OPENAI_EMBEDDING_MODEL")
 CHAT_INPUT_PRICE_PER_MTOK = env("CHAT_INPUT_PRICE_PER_MTOK")
 CHAT_OUTPUT_PRICE_PER_MTOK = env("CHAT_OUTPUT_PRICE_PER_MTOK")
 EMBEDDING_PRICE_PER_MTOK = env("EMBEDDING_PRICE_PER_MTOK")
-# Research agent (ADR 0007). Embeddings for its searches still come from LLM_PROVIDER.
+EMBEDDING_PROVIDER = env("EMBEDDING_PROVIDER")
+CLOUDFLARE_ACCOUNT_ID = env("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_API_TOKEN = env("CLOUDFLARE_API_TOKEN")
+CLOUDFLARE_EMBEDDING_MODEL = env("CLOUDFLARE_EMBEDDING_MODEL")
+CLOUDFLARE_MAX_DISTANCE = env("CLOUDFLARE_MAX_DISTANCE")
+# Research agent (ADR 0007). Its searches embed with EMBEDDING_PROVIDER, or LLM_PROVIDER if unset.
 AGENT_PROVIDER = env("AGENT_PROVIDER")
 AGENT_RUNTIME = env("AGENT_RUNTIME")  # loop (hand-written) | langgraph; a request can pick either
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY")
@@ -229,4 +243,7 @@ LOGGING = {
     "disable_existing_loggers": False,
     "handlers": {"console": {"class": "logging.StreamHandler"}},
     "root": {"handlers": ["console"], "level": env("LOG_LEVEL", default="INFO")},
+    # The vendor SDKs' HTTP clients log every request URL at INFO, and Cloudflare's carries the
+    # account id. Their warnings and errors still come through.
+    "loggers": {name: {"level": "WARNING"} for name in ("httpx", "httpx2")},
 }

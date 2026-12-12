@@ -1,7 +1,8 @@
-"""LLM provider interface plus two implementations.
+"""LLM provider interface and its implementations.
 
 `FakeProvider` is deterministic and offline: it is used by tests, CI and the
 retrieval eval, so none of them need an API key. `OpenAIProvider` is the real one.
+`CloudflareEmbeddings` only embeds: EMBEDDING_PROVIDER pairs it with either (ADR 0010).
 """
 
 from __future__ import annotations
@@ -12,12 +13,15 @@ import logging
 import math
 import re
 from functools import lru_cache
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from django.conf import settings
 
 from .tracing import llm_call, set_attributes
 from .types import AnswerResult, ContextChunk, EarlierQuery, EmbeddingResult, RewriteResult, Usage
+
+if TYPE_CHECKING:
+    import openai
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +151,45 @@ class FakeProvider:
         )
 
 
+def _embed(
+    client: openai.OpenAI, name: str, model: str, texts: list[str], dimensions: int | None = None
+) -> EmbeddingResult:
+    """One embeddings call in OpenAI's wire format: OpenAI itself, or a vendor's compatible endpoint.
+    `dimensions` asks the model for that vector size; leave it out for a model with a fixed size."""
+    import openai
+
+    with llm_call("embeddings", name, model) as span:
+        try:
+            if dimensions is None:
+                resp = client.embeddings.create(model=model, input=texts)
+            else:
+                resp = client.embeddings.create(model=model, input=texts, dimensions=dimensions)
+        except openai.APIStatusError as exc:
+            transient = exc.status_code in (408, 409, 429) or exc.status_code >= 500
+            # An exhausted quota or spend limit is a 429 too, but no retry cures it. OpenAI names it in
+            # `type`, and `code` varies (insufficient_quota, project_spend_limit_exceeded).
+            transient = transient and "insufficient_quota" not in (exc.code, exc.type)
+            # Never the message: it can echo the input.
+            logger.warning(
+                "%s embedding failed status=%s code=%s type=%s", name, exc.status_code, exc.code, exc.type
+            )
+            raise ProviderError(f"embedding failed: {exc}", transient=transient) from exc
+        except openai.OpenAIError as exc:
+            logger.warning("%s embedding failed error=%s", name, type(exc).__name__)
+            raise ProviderError(f"embedding failed: {exc}", transient=True) from exc
+        # A compatible endpoint can leave out `usage` and `index`; the SDK then reports them as None.
+        tokens = resp.usage.prompt_tokens if resp.usage else None
+        ordered = sorted(enumerate(resp.data), key=lambda p: p[0] if p[1].index is None else p[1].index)
+        vectors = [d.embedding for _, d in ordered]
+        set_attributes(
+            span,
+            gen_ai__response__model=resp.model,
+            gen_ai__usage__input_tokens=tokens,
+            gen_ai__embeddings__dimension__count=len(vectors[0]) if vectors else None,
+        )
+    return EmbeddingResult(vectors=vectors, usage=Usage(input_tokens=tokens or 0))
+
+
 class OpenAIProvider:
     name = "openai"
 
@@ -162,37 +205,7 @@ class OpenAIProvider:
         self.max_distance = settings.RAG_MAX_DISTANCE
 
     def embed(self, texts: list[str]) -> EmbeddingResult:
-        with llm_call("embeddings", self.name, self.embedding_model) as span:
-            try:
-                resp = self.client.embeddings.create(
-                    model=self.embedding_model,
-                    input=texts,
-                    dimensions=settings.EMBEDDING_DIM,
-                )
-            except self._openai.APIStatusError as exc:
-                transient = exc.status_code in (408, 409, 429) or exc.status_code >= 500
-                # An exhausted quota or spend limit is a 429 too, but no retry cures it. OpenAI names it in
-                # `type`, and `code` varies (insufficient_quota, project_spend_limit_exceeded).
-                transient = transient and "insufficient_quota" not in (exc.code, exc.type)
-                # Never the message: it can echo the input.
-                logger.warning(
-                    "openai embedding failed status=%s code=%s type=%s", exc.status_code, exc.code, exc.type
-                )
-                raise ProviderError(f"embedding failed: {exc}", transient=transient) from exc
-            except self._openai.OpenAIError as exc:
-                logger.warning("openai embedding failed error=%s", type(exc).__name__)
-                raise ProviderError(f"embedding failed: {exc}", transient=True) from exc
-            set_attributes(
-                span,
-                gen_ai__response__model=resp.model,
-                gen_ai__usage__input_tokens=resp.usage.prompt_tokens,
-                gen_ai__embeddings__dimension__count=settings.EMBEDDING_DIM,
-            )
-        ordered = sorted(resp.data, key=lambda d: d.index)
-        return EmbeddingResult(
-            vectors=[d.embedding for d in ordered],
-            usage=Usage(input_tokens=resp.usage.prompt_tokens),
-        )
+        return _embed(self.client, self.name, self.embedding_model, texts, settings.EMBEDDING_DIM)
 
     def _structured_chat(self, system: str, user: str, name: str, schema: dict) -> tuple[dict, Usage, str]:
         """One chat call with strict JSON-schema output. Returns the parsed object, usage and model."""
@@ -265,8 +278,68 @@ class OpenAIProvider:
         return RewriteResult(question=standalone, model=model, usage=usage)
 
 
-@lru_cache(maxsize=1)
-def _build(name: str) -> LLMProvider:
+class CloudflareEmbeddings:
+    """Embeddings from Cloudflare Workers AI, through its OpenAI-compatible endpoint. It has no
+    chat side: EMBEDDING_PROVIDER=cloudflare pairs it with LLM_PROVIDER's answers (ADR 0010)."""
+
+    name = "cloudflare"
+
+    def __init__(self) -> None:
+        import openai
+
+        if not (settings.CLOUDFLARE_ACCOUNT_ID and settings.CLOUDFLARE_API_TOKEN):
+            raise ProviderError("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set", transient=False)
+        self.client = openai.OpenAI(
+            api_key=settings.CLOUDFLARE_API_TOKEN,
+            base_url=f"https://api.cloudflare.com/client/v4/accounts/{settings.CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+            timeout=30,
+            max_retries=2,
+        )
+        self.embedding_model = settings.CLOUDFLARE_EMBEDDING_MODEL
+        self.max_distance = settings.CLOUDFLARE_MAX_DISTANCE
+
+    def embed(self, texts: list[str]) -> EmbeddingResult:
+        # shortcut: Cloudflare returns no `usage`, so a call counts as 0 tokens (free on the daily
+        # allocation); estimate them here if a paid Workers plan must count against the Demo budget.
+        result = _embed(self.client, self.name, self.embedding_model, texts)
+        column = settings.EMBEDDING_DIM
+        sizes = {len(v) for v in result.vectors}
+        if len(result.vectors) != len(texts) or any(size > column for size in sizes):
+            logger.warning(
+                "cloudflare embeddings unusable texts=%d vectors=%d sizes=%s column=%d",
+                len(texts),
+                len(result.vectors),
+                sorted(sizes),
+                column,
+            )
+            raise ProviderError("embedding response does not fit the request", transient=False)
+        # The model's vectors are shorter than the column. Trailing zeros change neither a dot
+        # product nor a norm, so cosine distance is the same as at the model's own size.
+        padded = [[*v, *([0.0] * (column - len(v)))] for v in result.vectors]
+        return EmbeddingResult(vectors=padded, usage=result.usage)
+
+
+class SplitProvider:
+    """Answers and rewrites from one provider; embeddings, and their relevance cut-off, from another."""
+
+    def __init__(self, chat: LLMProvider, embedder: CloudflareEmbeddings) -> None:
+        self.chat = chat
+        self.embedder = embedder
+        # Both vendors, so a fake chat side doesn't switch the spend caps off (apps/core/budget.py).
+        self.name = f"{chat.name}+{embedder.name}"
+        self.max_distance = embedder.max_distance
+
+    def embed(self, texts: list[str]) -> EmbeddingResult:
+        return self.embedder.embed(texts)
+
+    def answer(self, question: str, chunks: list[ContextChunk]) -> AnswerResult:
+        return self.chat.answer(question, chunks)
+
+    def rewrite(self, question: str, history: list[EarlierQuery]) -> RewriteResult:
+        return self.chat.rewrite(question, history)
+
+
+def _chat_provider(name: str) -> LLMProvider:
     if name == "fake":
         return FakeProvider()
     if name == "openai":
@@ -274,5 +347,15 @@ def _build(name: str) -> LLMProvider:
     raise ProviderError(f"unknown LLM_PROVIDER: {name}")
 
 
+@lru_cache(maxsize=1)
+def _build(name: str, embedder: str = "") -> LLMProvider:
+    provider = _chat_provider(name)
+    if not embedder:
+        return provider  # it embeds too
+    if embedder == "cloudflare":
+        return SplitProvider(provider, CloudflareEmbeddings())
+    raise ProviderError(f"unknown EMBEDDING_PROVIDER: {embedder}")
+
+
 def get_provider() -> LLMProvider:
-    return _build(settings.LLM_PROVIDER)
+    return _build(settings.LLM_PROVIDER, settings.EMBEDDING_PROVIDER)

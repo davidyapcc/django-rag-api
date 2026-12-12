@@ -25,6 +25,7 @@ Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github
 - **Web demo:** a server-rendered UI (Django templates + HTMX) with one-click **Guest** accounts that expire after 24 hours, **Sample documents** with suggested questions, and answers that expand to show the cited chunks and what the question cost.
 - **Demo budget and Allowance:** a global cap on LLM spend per UTC day (`DEMO_DAILY_BUDGET_USD`, default USD 0.50), and each Owner's daily share of it (`ALLOWANCE_DAILY_USD`, default USD 0.10; `GUEST_ALLOWANCE_DAILY_USD`, USD 0.05 for Guests), so one person can't use up the demo for everyone. Once either is reached, new questions and uploads are declined until the next UTC day, through both the UI and the API.
 - **Offline mode:** `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake` swap in deterministic local providers, so tests, CI and both evals need no API key.
+- **Embeddings from a second vendor (optional):** `EMBEDDING_PROVIDER=cloudflare` embeds with Cloudflare Workers AI (`@cf/baai/bge-m3`, free daily allocation) while `LLM_PROVIDER` keeps writing the answers, so semantic retrieval no longer needs an OpenAI key ([ADR 0010](docs/adr/0010-embeddings-from-a-second-vendor-padded-to-the-column.md)).
 
 ## Architecture
 
@@ -34,7 +35,7 @@ flowchart LR
     API -->|extract + store pending| ING[Ingestion service]
     ING -->|enqueue doc id| Q[Task backend<br/>QStash or Immediate]
     Q -->|signed callback| TASK[Ingest task<br/>chunk + embed]
-    TASK -->|embeddings| P[(LLM provider<br/>OpenAI or Fake)]
+    TASK -->|embeddings| P[(LLM provider<br/>OpenAI, Cloudflare or Fake)]
     TASK -->|chunks + ready| DB[(PostgreSQL + pgvector<br/>HNSW cosine + GIN full-text)]
     API --> QA[Ask service]
     QA -->|embed question| P
@@ -58,7 +59,7 @@ flowchart LR
 | Agent models: Claude and Fake tool-calling adapters | `rag/agent_models.py` |
 | LangChain chat models: `ChatAnthropic` and the session adapter | `rag/langchain_models.py` |
 | Push-queue task backend & QStash signature checks | `apps/documents/qstash.py` |
-| Provider interface + OpenAI and Fake implementations | `rag/providers.py` |
+| Provider interface + OpenAI, Fake and Cloudflare (embeddings only) implementations | `rag/providers.py` |
 | Chunking, extraction, pricing, pipeline spans | `rag/` |
 | Tracing setup (off unless an OTLP endpoint is set) | `apps/core/tracing.py` |
 | Error tracking setup and scrubbing (off unless `SENTRY_DSN` is set) | `apps/core/errors.py` |
@@ -132,7 +133,7 @@ uv run python manage.py migrate
 uv run python manage.py runserver
 ```
 
-Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` in `.env` for real answers.
+Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` in `.env` for real answers. For real embeddings without OpenAI, set `EMBEDDING_PROVIDER=cloudflare` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token with the Workers AI permissions), and `EMBEDDING_PRICE_PER_MTOK=0` on the free allocation. After switching who embeds, run `uv run python manage.py reembed --all`: vectors from different models can't be compared.
 
 ## Quality gates
 
@@ -157,7 +158,7 @@ CI (GitHub Actions) runs all of these against a real pgvector Postgres service, 
 | `answer_keyword_rate` | answer contains the expected facts | ≥ 0.75 |
 | `abstain_rate` | unanswerable questions get no citations | 1.00 |
 
-CI runs it with the offline provider, so a change to chunking, retrieval or the relevance cut-off that hurts quality fails the build. Run it with `LLM_PROVIDER=openai` to measure the real model and tune `RAG_MAX_DISTANCE`. Each run reports its own cost.
+CI runs it with the offline provider, so a change to chunking, retrieval or the relevance cut-off that hurts quality fails the build. Run it with `LLM_PROVIDER=openai` to measure the real model and tune `RAG_MAX_DISTANCE`, or with `LLM_PROVIDER=fake EMBEDDING_PROVIDER=cloudflare` to measure Cloudflare's embeddings and tune `CLOUDFLARE_MAX_DISTANCE` for free. Each run reports its own cost.
 
 ### The agent eval
 
@@ -281,6 +282,7 @@ CI runs this on every PR: `helm lint`, kubeconform against the Kubernetes schema
 - **A hand-written agent loop, not a framework.** The service's guarantees (Owner-bound tools, budget checks on every call, citations limited to what a tool returned, step limits, content-free spans) live in the loop, where a framework would hide them behind callbacks. Vendor adapters keep each model's transcript in its own shape. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
 - **A LangGraph runtime beside it, for comparison.** The same agent runs as a LangGraph graph with the same tools, guards and eval, so the framework's cost and benefit are measured rather than assumed. See [Agent runtimes compared](#agent-runtimes-compared) and [ADR 0009](docs/adr/0009-langgraph-runtime-beside-the-hand-written-loop.md).
 - **Provider interface.** OpenAI and the fake provider implement the same three methods (`embed`, `answer`, `rewrite`). Swapping to another vendor is one class plus one setting. Each provider owns its relevance cut-off because embedding models differ in scale.
+- **Embeddings can come from a second vendor, padded to the column.** `EMBEDDING_PROVIDER` takes `embed` and the cut-off from one vendor and the answers from another, behind the same interface. Cloudflare's `bge-m3` returns 1024 numbers for a 1536 column, so its vectors are padded with zeros, which leaves cosine distance unchanged, rather than migrating the column and dropping every stored vector. See [ADR 0010](docs/adr/0010-embeddings-from-a-second-vendor-padded-to-the-column.md).
 - **Structured output plus server-side citation validation.** JSON-schema output removes brittle parsing, and filtering cited ids against what was actually retrieved means the API never returns a citation it can't back up.
 - **Spend tracked per day, in ledgers.** The Demo budget reads a `DailySpend` ledger and each Owner's Allowance an `OwnerDailySpend` ledger, rather than summing Queries and Documents, so deleting a Guest or a Document never hands budget back.
 - **Allowance per day, not per month.** It shares the Demo budget's window: a monthly per-user cap wouldn't stop one Owner using up today's shared budget, and Guests only live 24 hours. Registering again gets a fresh Allowance, so the Demo budget stays the real backstop; the Allowance is about fairness.

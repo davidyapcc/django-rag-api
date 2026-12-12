@@ -12,6 +12,9 @@ _span_exporter = None
 @pytest.fixture(autouse=True)
 def _fake_provider(settings):
     settings.LLM_PROVIDER = "fake"
+    settings.EMBEDDING_PROVIDER = ""
+    # A local .env sets this to 0 for Cloudflare's free allocation; spend tests need a price.
+    settings.EMBEDDING_PRICE_PER_MTOK = 0.02
     settings.AGENT_PROVIDER = "fake"
     settings.TASKS = {"default": {"BACKEND": "django.tasks.backends.immediate.ImmediateBackend"}}
     settings.SECURE_SSL_REDIRECT = False
