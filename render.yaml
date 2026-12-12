@@ -26,8 +26,6 @@ services:
         sync: false
       - key: CLOUDFLARE_API_TOKEN
         sync: false # a token with the Workers AI Read and Edit permissions
-      - key: EMBEDDING_PRICE_PER_MTOK
-        value: "0" # the free daily allocation costs nothing
       - key: AGENT_PROVIDER
         value: anthropic
       - key: ANTHROPIC_API_KEY
