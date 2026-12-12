@@ -73,6 +73,18 @@ def test_provider_failure_returns_502(auth_api, uploaded, monkeypatch):
     assert ask(auth_api, question="French press grind?").status_code == 502
 
 
+def test_embedding_failure_falls_back_to_keyword_search(auth_api, uploaded, monkeypatch):
+    def down(self, texts):
+        raise ProviderError("down")
+
+    monkeypatch.setattr(providers.FakeProvider, "embed", down)
+    resp = ask(auth_api, question="What grind does a French press need?")
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["citations"][0]["document_id"] == uploaded["id"]
+    assert Query.objects.get(pk=data["id"]).embedding_tokens == 0
+
+
 def test_validation(auth_api):
     assert ask(auth_api, question="").status_code == 400
     assert ask(auth_api, question="x", top_k=50).status_code == 400

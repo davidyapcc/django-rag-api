@@ -12,7 +12,7 @@ from pgvector.django import CosineDistance
 from apps.core import budget
 from apps.documents.models import Chunk, Document
 from rag.pricing import chat_cost, embedding_cost
-from rag.providers import LLMProvider, get_provider
+from rag.providers import LLMProvider, ProviderError, get_provider
 from rag.tracing import set_attributes, stage
 from rag.types import AnswerResult, ContextChunk, EarlierQuery, RewriteResult, Usage
 
@@ -204,13 +204,20 @@ def _ask(
     # Earlier answers stop here: from this point on only the standalone question is used.
     search_question = rewrite.question if rewrite else question
 
+    vector: list[float] | None = None
+    embedding_usage = Usage()
     with stage("ask.embed", llm__provider=provider.name) as span:
-        embedded = provider.embed([search_question])
-        set_attributes(span, llm__embedding_tokens=embedded.usage.input_tokens)
+        try:
+            embedded = provider.embed([search_question])
+        except ProviderError as exc:
+            # Embeddings are down (quota, outage) and may be another vendor than the one that
+            # answers (ADR 0010): the full-text gate alone still finds exact words.
+            logger.warning("ask: embedding failed (%s), keyword search only", type(exc).__name__)
+        else:
+            vector, embedding_usage = embedded.vectors[0], embedded.usage
+        set_attributes(span, llm__embedding_tokens=embedding_usage.input_tokens)
     with stage("ask.retrieve", top_k=top_k, max_distance=provider.max_distance) as span:
-        hits = retrieve(
-            owner, search_question, embedded.vectors[0], top_k, provider.max_distance, document_ids
-        )
+        hits = retrieve(owner, search_question, vector, top_k, provider.max_distance, document_ids)
         set_attributes(
             span,
             retrieved_count=len(hits),
@@ -249,8 +256,8 @@ def _ask(
         model=result.model,
         input_tokens=chat_usage.input_tokens,
         output_tokens=chat_usage.output_tokens,
-        embedding_tokens=embedded.usage.input_tokens,
-        cost_usd=chat_cost(chat_usage) + embedding_cost(embedded.usage),
+        embedding_tokens=embedding_usage.input_tokens,
+        cost_usd=chat_cost(chat_usage) + embedding_cost(embedding_usage),
         latency_ms=int((time.monotonic() - started) * 1000),
     )
     query.cited_chunks.set(cited)

@@ -1,9 +1,9 @@
 import json
 
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from evals.runner import run_eval
+from rag.providers import get_provider
 
 THRESHOLDS = {
     "retrieval_hit_rate": 0.9,
@@ -22,7 +22,7 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         report = run_eval()
         summary = report.as_dict()
-        summary["provider"] = settings.LLM_PROVIDER
+        summary["provider"] = get_provider().name  # names the embedder too: "fake+cloudflare"
         if options["verbose_cases"]:
             for c in report.cases:
                 self.stdout.write(f"- {c.question}\n    -> {c.answer}")

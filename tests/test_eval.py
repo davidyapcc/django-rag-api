@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -24,6 +26,12 @@ def test_eval_leaves_no_data():
 def test_command_passes(capsys):
     call_command("run_eval", "--verbose-cases")
     assert "eval passed" in capsys.readouterr().out
+
+
+def test_command_names_the_provider_that_embedded(monkeypatch, capsys):
+    monkeypatch.setattr(cmd, "get_provider", lambda: SimpleNamespace(name="fake+cloudflare"), raising=False)
+    call_command("run_eval")
+    assert '"provider": "fake+cloudflare"' in capsys.readouterr().out
 
 
 def test_command_fails_on_regression(monkeypatch):

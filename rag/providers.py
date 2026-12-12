@@ -152,10 +152,16 @@ class FakeProvider:
 
 
 def _embed(
-    client: openai.OpenAI, name: str, model: str, texts: list[str], dimensions: int | None = None
+    client: openai.OpenAI,
+    name: str,
+    model: str,
+    texts: list[str],
+    dimensions: int | None = None,
+    permanent: tuple[int, ...] = (),
 ) -> EmbeddingResult:
     """One embeddings call in OpenAI's wire format: OpenAI itself, or a vendor's compatible endpoint.
-    `dimensions` asks the model for that vector size; leave it out for a model with a fixed size."""
+    `dimensions` asks the model for that vector size; leave it out for a model with a fixed size.
+    `permanent` lists statuses that no retry cures at this vendor."""
     import openai
 
     with llm_call("embeddings", name, model) as span:
@@ -169,6 +175,7 @@ def _embed(
             # An exhausted quota or spend limit is a 429 too, but no retry cures it. OpenAI names it in
             # `type`, and `code` varies (insufficient_quota, project_spend_limit_exceeded).
             transient = transient and "insufficient_quota" not in (exc.code, exc.type)
+            transient = transient and exc.status_code not in permanent
             # Never the message: it can echo the input.
             logger.warning(
                 "%s embedding failed status=%s code=%s type=%s", name, exc.status_code, exc.code, exc.type
@@ -301,7 +308,9 @@ class CloudflareEmbeddings:
     def embed(self, texts: list[str]) -> EmbeddingResult:
         # shortcut: Cloudflare returns no `usage`, so a call counts as 0 tokens (free on the daily
         # allocation); estimate them here if a paid Workers plan must count against the Demo budget.
-        result = _embed(self.client, self.name, self.embedding_model, texts)
+        # A spent daily allocation is a 429 (code 3036) until 00:00 UTC. The rate limit, the other
+        # 429, is 3000 requests a minute, far more than this app sends, so a 429 is permanent here.
+        result = _embed(self.client, self.name, self.embedding_model, texts, permanent=(429,))
         column = settings.EMBEDDING_DIM
         sizes = {len(v) for v in result.vectors}
         if len(result.vectors) != len(texts) or any(size > column for size in sizes):

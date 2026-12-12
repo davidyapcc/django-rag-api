@@ -346,7 +346,8 @@ def test_cloudflare_response_that_does_not_fit_is_a_permanent_failure(cloudflare
     assert "secret" not in caplog.text
 
 
-@pytest.mark.parametrize(("status_code", "expected_transient"), [(401, False), (429, True), (503, True)])
+# 429 is permanent here: Cloudflare sends it when the daily allocation is spent (code 3036).
+@pytest.mark.parametrize(("status_code", "expected_transient"), [(401, False), (429, False), (503, True)])
 def test_cloudflare_embed_status_sets_transient(cloudflare, status_code, expected_transient, caplog):
     response = MagicMock(status_code=status_code, headers={})
     cloudflare.client.embeddings.create.side_effect = openai.APIStatusError(

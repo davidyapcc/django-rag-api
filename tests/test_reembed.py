@@ -10,7 +10,7 @@ from django.utils import timezone
 from apps.core import budget
 from apps.core.models import DailySpend
 from apps.documents.models import Chunk, Document
-from apps.documents.services import Upload, ingest
+from apps.documents.services import Upload, ingest, ready_documents
 from apps.qa.services import retrieve
 from rag import providers
 from rag.providers import ProviderError
@@ -110,3 +110,8 @@ def test_reembed_all_replaces_vectors_from_an_earlier_embedding_model(
     assert _vector(Chunk.objects.get(document=embedded)) == old[::-1]
     assert not Chunk.objects.filter(owner=user, embedding__isnull=True).exists()
     assert "2 document" in capsys.readouterr().out
+
+
+def test_reembed_all_does_not_load_document_text(keyword_only):
+    (doc,) = ready_documents()
+    assert "text" in doc.get_deferred_fields()  # up to 2 MB a Document, and the command never reads it

@@ -221,7 +221,8 @@ def keyword_only_documents():
 
 def ready_documents():
     """Every ready Document, any Owner: for the operator's `reembed --all`, not for a request."""
-    return Document.objects.filter(status=Document.Status.READY).select_related("owner")
+    # Not `text`: it is up to 2 MB a Document, and re-embedding reads the Chunks.
+    return Document.objects.filter(status=Document.Status.READY).select_related("owner").defer("text")
 
 
 def reembed_document(doc: Document, *, all_chunks: bool = False) -> int:
