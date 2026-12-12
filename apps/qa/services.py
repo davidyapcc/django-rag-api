@@ -11,7 +11,7 @@ from pgvector.django import CosineDistance
 
 from apps.core import budget
 from apps.documents.models import Chunk, Document
-from rag.pricing import chat_cost, embedding_cost
+from rag.pricing import embedding_cost
 from rag.providers import LLMProvider, ProviderError, get_provider
 from rag.tracing import set_attributes, stage
 from rag.types import AnswerResult, ContextChunk, EarlierQuery, RewriteResult, Usage
@@ -257,7 +257,7 @@ def _ask(
         input_tokens=chat_usage.input_tokens,
         output_tokens=chat_usage.output_tokens,
         embedding_tokens=embedding_usage.input_tokens,
-        cost_usd=chat_cost(chat_usage) + embedding_cost(embedding_usage),
+        cost_usd=result.cost_usd + (rewrite.cost_usd if rewrite else 0) + embedding_cost(embedding_usage),
         latency_ms=int((time.monotonic() - started) * 1000),
     )
     query.cited_chunks.set(cited)

@@ -17,6 +17,10 @@ services:
         value: openai
       - key: OPENAI_API_KEY
         sync: false
+      # Claude answers /ask when OpenAI fails, e.g. at its spend limit (ADR 0011). Uses the
+      # ANTHROPIC_* settings below, which the agent already needs.
+      - key: LLM_FALLBACK_PROVIDER
+        value: anthropic
       # Embeddings come from Cloudflare Workers AI; OpenAI still writes the /ask answers (ADR 0010).
       # Set both CLOUDFLARE_* values in the dashboard before this deploys: without them every
       # upload and question fails. After the switch run `manage.py reembed --all` once.

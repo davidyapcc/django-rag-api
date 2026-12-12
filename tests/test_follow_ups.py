@@ -11,6 +11,7 @@ from apps.core.models import DailySpend
 from apps.qa.models import Query
 from apps.qa.services import PredecessorNotFoundError, ask
 from rag import providers
+from rag.pricing import chat_cost
 from rag.providers import ProviderError
 from rag.types import RewriteResult, Usage
 
@@ -35,7 +36,8 @@ def _stub_rewrite(monkeypatch, question="What grind does a French press need, an
 
     def rewrite(self, q, history):
         calls.append((q, list(history)))
-        return RewriteResult(question, "fake", usage or Usage(5, 7))
+        spent = usage or Usage(5, 7)
+        return RewriteResult(question, "fake", spent, chat_cost(spent))  # priced like FakeProvider
 
     monkeypatch.setattr(providers.FakeProvider, "rewrite", rewrite)
     return calls

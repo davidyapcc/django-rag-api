@@ -481,3 +481,48 @@ def test_provider_setup_failure_is_logged(settings, caplog):
     with pytest.raises(ProviderError):
         get_provider()
     assert "provider setup failed: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be set" in caplog.text
+
+
+# A spent quota is a 429 like a rate limit, and the SDK retries every 429. No retry cures it.
+
+
+def _openai_over_http(monkeypatch, settings, response):
+    """An OpenAIProvider whose real SDK client talks to a stub transport. Returns the requests sent."""
+    import httpx2
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return response()
+
+    real = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai, "DefaultHttpxClient", lambda **kw: real(transport=httpx2.MockTransport(handler), **kw)
+    )
+    settings.OPENAI_API_KEY = "sk-test"
+    return OpenAIProvider(), sent
+
+
+def test_a_spent_openai_quota_is_not_retried(monkeypatch, settings):
+    import httpx2
+
+    body = {
+        "error": {"message": "secret", "type": "insufficient_quota", "code": "project_spend_limit_exceeded"}
+    }
+    provider, sent = _openai_over_http(monkeypatch, settings, lambda: httpx2.Response(429, json=body))
+    with pytest.raises(ProviderError):
+        provider.answer("q", [])
+    assert len(sent) == 1
+
+
+def test_an_openai_rate_limit_is_still_retried(monkeypatch, settings):
+    import httpx2
+
+    body = {"error": {"message": "slow down", "type": "requests", "code": "rate_limit_exceeded"}}
+    provider, sent = _openai_over_http(
+        monkeypatch, settings, lambda: httpx2.Response(429, json=body, headers={"retry-after-ms": "1"})
+    )
+    with pytest.raises(ProviderError):
+        provider.answer("q", [])
+    assert len(sent) == 3  # the first try and the SDK's two retries

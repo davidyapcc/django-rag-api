@@ -12,15 +12,18 @@ import json
 import logging
 import math
 import re
+from decimal import Decimal
 from functools import lru_cache
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from django.conf import settings
 
+from .pricing import chat_cost
 from .tracing import llm_call, set_attributes
 from .types import AnswerResult, ContextChunk, EarlierQuery, EmbeddingResult, RewriteResult, Usage
 
 if TYPE_CHECKING:
+    import httpx2
     import openai
 
 logger = logging.getLogger(__name__)
@@ -131,24 +134,17 @@ class FakeProvider:
         lines = [ln for ln in best.text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
         sentences = [s for ln in lines for s in re.split(r"(?<=[.!?])\s+", ln.strip())]
         top = max(sentences, key=lambda s: len(q & set(_tokens(s))))
+        usage = Usage(input_tokens=len(q), output_tokens=len(_tokens(top)))
         return AnswerResult(
-            answer=top,
-            cited_chunk_ids=[best.id],
-            model="fake",
-            usage=Usage(input_tokens=len(q), output_tokens=len(_tokens(top))),
+            answer=top, cited_chunk_ids=[best.id], model="fake", usage=usage, cost_usd=chat_cost(usage)
         )
 
     def rewrite(self, question: str, history: list[EarlierQuery]) -> RewriteResult:
         """Joins the predecessor's question onto the follow-up, so retrieval sees both."""
         standalone = f"{history[-1].question} {question}" if history else question
         seen = " ".join(f"{t.question} {t.answer}" for t in history)
-        return RewriteResult(
-            question=standalone,
-            model="fake",
-            usage=Usage(
-                input_tokens=len(_tokens(f"{seen} {question}")), output_tokens=len(_tokens(standalone))
-            ),
-        )
+        usage = Usage(input_tokens=len(_tokens(f"{seen} {question}")), output_tokens=len(_tokens(standalone)))
+        return RewriteResult(question=standalone, model="fake", usage=usage, cost_usd=chat_cost(usage))
 
 
 def _log_failure(what: str, exc: Exception) -> None:
@@ -159,6 +155,16 @@ def _log_failure(what: str, exc: Exception) -> None:
         logger.warning("%s failed status=%s code=%s type=%s", what, exc.status_code, exc.code, exc.type)
     else:
         logger.warning("%s failed error=%s", what, type(exc).__name__)
+
+
+def _no_retry_on_spent_quota(response: httpx2.Response) -> None:
+    """An httpx event hook. OpenAI answers a spent quota or spend limit with a 429, like a rate limit,
+    and its SDK retries every 429. No retry cures this one, so mark it the way the SDK reads."""
+    if response.status_code != 429:
+        return
+    response.read()
+    if b"insufficient_quota" in response.content:
+        response.headers["x-should-retry"] = "false"
 
 
 def _embed(
@@ -204,7 +210,60 @@ def _embed(
     return EmbeddingResult(vectors=vectors, usage=Usage(input_tokens=tokens or 0))
 
 
-class OpenAIProvider:
+class JsonChat:
+    """`answer` and `rewrite` on top of one structured-output call. A vendor supplies the call and
+    its price, so every vendor gets the same prompts, fencing and checks."""
+
+    name: str
+
+    def _structured_chat(self, system: str, user: str, name: str, schema: dict) -> tuple[dict, Usage, str]:
+        """One chat call whose reply follows `schema`. Returns the parsed object, usage and model."""
+        raise NotImplementedError
+
+    def _cost(self, usage: Usage) -> Decimal:
+        raise NotImplementedError
+
+    def _load(self, text: str) -> Any:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            logger.warning("%s chat failed error=invalid_json", self.name)
+            raise ProviderError("model returned invalid JSON", transient=False) from exc
+
+    def answer(self, question: str, chunks: list[ContextChunk]) -> AnswerResult:
+        context = "\n\n".join(
+            f'<chunk id="{c.id}" document="{c.document_title}">\n{c.text}\n</chunk>' for c in chunks
+        )
+        data, usage, model = self._structured_chat(
+            SYSTEM_PROMPT, f"Context:\n{context}\n\nQuestion: {question}", "cited_answer", ANSWER_SCHEMA
+        )
+        return AnswerResult(
+            answer=data["answer"],
+            cited_chunk_ids=[int(i) for i in data["cited_chunk_ids"]],
+            model=model,
+            usage=usage,
+            cost_usd=self._cost(usage),
+        )
+
+    def rewrite(self, question: str, history: list[EarlierQuery]) -> RewriteResult:
+        earlier = "\n\n".join(
+            f"<query>\n<question>\n{q.question}\n</question>\n<answer>\n{q.answer}\n</answer>\n</query>"
+            for q in history
+        )
+        data, usage, model = self._structured_chat(
+            REWRITE_PROMPT,
+            f"Earlier queries:\n{earlier}\n\nFollow-up: {question}",
+            "standalone_question",
+            REWRITE_SCHEMA,
+        )
+        standalone = str(data.get("question", "")).strip()
+        if not standalone:
+            logger.warning("%s chat failed error=empty_question", self.name)
+            raise ProviderError("model returned an empty question")
+        return RewriteResult(question=standalone, model=model, usage=usage, cost_usd=self._cost(usage))
+
+
+class OpenAIProvider(JsonChat):
     name = "openai"
 
     def __init__(self) -> None:
@@ -213,7 +272,12 @@ class OpenAIProvider:
         if not settings.OPENAI_API_KEY:
             raise ProviderError("OPENAI_API_KEY is not set", transient=False)
         self._openai = openai
-        self.client = openai.OpenAI(api_key=settings.OPENAI_API_KEY, timeout=30, max_retries=2)
+        self.client = openai.OpenAI(
+            api_key=settings.OPENAI_API_KEY,
+            timeout=30,
+            max_retries=2,
+            http_client=openai.DefaultHttpxClient(event_hooks={"response": [_no_retry_on_spent_quota]}),
+        )
         self.chat_model = settings.OPENAI_CHAT_MODEL
         self.embedding_model = settings.OPENAI_EMBEDDING_MODEL
         self.max_distance = settings.RAG_MAX_DISTANCE
@@ -221,8 +285,10 @@ class OpenAIProvider:
     def embed(self, texts: list[str]) -> EmbeddingResult:
         return _embed(self.client, self.name, self.embedding_model, texts, settings.EMBEDDING_DIM)
 
+    def _cost(self, usage: Usage) -> Decimal:
+        return chat_cost(usage)
+
     def _structured_chat(self, system: str, user: str, name: str, schema: dict) -> tuple[dict, Usage, str]:
-        """One chat call with strict JSON-schema output. Returns the parsed object, usage and model."""
         with llm_call("chat", self.name, self.chat_model) as span:
             try:
                 resp = self.client.chat.completions.create(
@@ -250,11 +316,7 @@ class OpenAIProvider:
         if choice.message.refusal:
             logger.warning("%s chat failed error=refusal", self.name)
             raise ProviderError("model refused to answer")
-        try:
-            data = json.loads(choice.message.content or "")
-        except json.JSONDecodeError as exc:
-            logger.warning("%s chat failed error=invalid_json", self.name)
-            raise ProviderError("model returned invalid JSON") from exc
+        data = self._load(choice.message.content or "")
         usage = resp.usage
         return (
             data,
@@ -264,37 +326,6 @@ class OpenAIProvider:
             ),
             resp.model,
         )
-
-    def answer(self, question: str, chunks: list[ContextChunk]) -> AnswerResult:
-        context = "\n\n".join(
-            f'<chunk id="{c.id}" document="{c.document_title}">\n{c.text}\n</chunk>' for c in chunks
-        )
-        data, usage, model = self._structured_chat(
-            SYSTEM_PROMPT, f"Context:\n{context}\n\nQuestion: {question}", "cited_answer", ANSWER_SCHEMA
-        )
-        return AnswerResult(
-            answer=data["answer"],
-            cited_chunk_ids=[int(i) for i in data["cited_chunk_ids"]],
-            model=model,
-            usage=usage,
-        )
-
-    def rewrite(self, question: str, history: list[EarlierQuery]) -> RewriteResult:
-        earlier = "\n\n".join(
-            f"<query>\n<question>\n{q.question}\n</question>\n<answer>\n{q.answer}\n</answer>\n</query>"
-            for q in history
-        )
-        data, usage, model = self._structured_chat(
-            REWRITE_PROMPT,
-            f"Earlier queries:\n{earlier}\n\nFollow-up: {question}",
-            "standalone_question",
-            REWRITE_SCHEMA,
-        )
-        standalone = str(data.get("question", "")).strip()
-        if not standalone:
-            logger.warning("%s chat failed error=empty_question", self.name)
-            raise ProviderError("model returned an empty question")
-        return RewriteResult(question=standalone, model=model, usage=usage)
 
 
 class CloudflareEmbeddings:
@@ -360,6 +391,44 @@ class SplitProvider:
         return self.chat.rewrite(question, history)
 
 
+class FallbackChat:
+    """Answers and rewrites from `primary`; when it fails, from `fallback` (ADR 0011). Embeddings and
+    their cut-off stay with `primary`: another model's vectors can't be compared with stored ones."""
+
+    def __init__(self, primary: LLMProvider, fallback: JsonChat) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.name = primary.name
+        self.max_distance = primary.max_distance
+
+    def embed(self, texts: list[str]) -> EmbeddingResult:
+        return self.primary.embed(texts)
+
+    def answer(self, question: str, chunks: list[ContextChunk]) -> AnswerResult:
+        try:
+            return self.primary.answer(question, chunks)
+        except ProviderError as exc:
+            self._log("answer", exc)
+            return self.fallback.answer(question, chunks)
+
+    def rewrite(self, question: str, history: list[EarlierQuery]) -> RewriteResult:
+        try:
+            return self.primary.rewrite(question, history)
+        except ProviderError as exc:
+            self._log("rewrite", exc)
+            return self.fallback.rewrite(question, history)
+
+    def _log(self, what: str, exc: ProviderError) -> None:
+        # The cause is already logged by the primary; never the message, which can echo the input.
+        logger.warning(
+            "%s %s failed (%s), answering with %s",
+            self.primary.name,
+            what,
+            type(exc).__name__,
+            self.fallback.name,
+        )
+
+
 def _chat_provider(name: str) -> LLMProvider:
     if name == "fake":
         return FakeProvider()
@@ -369,8 +438,14 @@ def _chat_provider(name: str) -> LLMProvider:
 
 
 @lru_cache(maxsize=1)
-def _build(name: str, embedder: str = "") -> LLMProvider:
+def _build(name: str, embedder: str = "", fallback: str = "") -> LLMProvider:
     provider = _chat_provider(name)
+    if fallback == "anthropic":
+        from .claude_chat import ClaudeChat  # here: rag.claude_chat imports this module
+
+        provider = FallbackChat(provider, ClaudeChat())
+    elif fallback:
+        raise ProviderError(f"unknown LLM_FALLBACK_PROVIDER: {fallback}")
     if not embedder:
         return provider  # it embeds too
     if embedder == "cloudflare":
@@ -380,7 +455,7 @@ def _build(name: str, embedder: str = "") -> LLMProvider:
 
 def get_provider() -> LLMProvider:
     try:
-        return _build(settings.LLM_PROVIDER, settings.EMBEDDING_PROVIDER)
+        return _build(settings.LLM_PROVIDER, settings.EMBEDDING_PROVIDER, settings.LLM_FALLBACK_PROVIDER)
     except ProviderError as exc:
         # A missing key or a wrong name fails every request, and the views only say "unavailable".
         # These messages name a setting; they hold no content.

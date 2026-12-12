@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,8 @@ class AnswerResult:
     cited_chunk_ids: list[int]
     model: str
     usage: Usage = field(default_factory=Usage)
+    # Priced by the provider that answered: with a fallback, that can be another vendor.
+    cost_usd: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -48,3 +51,4 @@ class RewriteResult:
     question: str
     model: str
     usage: Usage = field(default_factory=Usage)
+    cost_usd: Decimal = Decimal(0)

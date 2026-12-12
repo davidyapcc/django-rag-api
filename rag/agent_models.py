@@ -26,6 +26,7 @@ from .tracing import llm_call, set_attributes
 from .types import ContextChunk, Usage
 
 if TYPE_CHECKING:
+    import anthropic
     from anthropic.types import MessageParam, ToolParam
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,31 @@ def anthropic_tools(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     ]
 
 
+def anthropic_client() -> anthropic.Anthropic:
+    """The Claude client for the agent and for the answer fallback (ADR 0011)."""
+    import anthropic
+
+    if not settings.ANTHROPIC_API_KEY:
+        raise ProviderError("ANTHROPIC_API_KEY is not set", transient=False)
+    return anthropic.Anthropic(
+        api_key=settings.ANTHROPIC_API_KEY,
+        timeout=60,
+        max_retries=2,
+        # The SDK's own spans nest under ours. Pin metadata-only so an environment variable
+        # can never switch on prompt and completion capture (telemetry carries no content).
+        open_telemetry={"traces": {"content_mode": "metadata_only"}},
+    )
+
+
+def billed_usage(usage: anthropic.types.Usage) -> Usage:
+    """Claude's usage as billed: `input_tokens` excludes cache reads and writes, so add them, and
+    cost is never understated."""
+    input_tokens = (
+        usage.input_tokens + (usage.cache_read_input_tokens or 0) + (usage.cache_creation_input_tokens or 0)
+    )
+    return Usage(input_tokens, usage.output_tokens)
+
+
 @contextmanager
 def claude_errors() -> Iterator[None]:
     """Anthropic SDK errors as ProviderErrors, so a Claude call fails the same way on both runtimes."""
@@ -235,19 +261,13 @@ class _AnthropicSession:
                     output_config={"effort": cast(Any, self.m.effort)},
                     messages=self.messages,
                 )
-            usage = resp.usage
-            # input_tokens excludes cache reads and writes; count them so cost is never understated.
-            input_tokens = (
-                usage.input_tokens
-                + (usage.cache_read_input_tokens or 0)
-                + (usage.cache_creation_input_tokens or 0)
-            )
+            usage = billed_usage(resp.usage)
             set_attributes(
                 span,
                 gen_ai__response__id=resp.id,
                 gen_ai__response__model=resp.model,
                 gen_ai__response__finish_reasons=[resp.stop_reason] if resp.stop_reason else None,
-                gen_ai__usage__input_tokens=input_tokens,
+                gen_ai__usage__input_tokens=usage.input_tokens,
                 gen_ai__usage__output_tokens=usage.output_tokens,
             )
 
@@ -261,7 +281,7 @@ class _AnthropicSession:
             text=text,
             tool_calls=[] if unusable else calls,
             model=resp.model,
-            usage=Usage(input_tokens, usage.output_tokens),
+            usage=usage,
             finish_reason=resp.stop_reason or "",
             unusable=unusable,
         )
@@ -290,18 +310,7 @@ class AnthropicAgentModel:
     name = "anthropic"
 
     def __init__(self) -> None:
-        import anthropic
-
-        if not settings.ANTHROPIC_API_KEY:
-            raise ProviderError("ANTHROPIC_API_KEY is not set", transient=False)
-        self.client = anthropic.Anthropic(
-            api_key=settings.ANTHROPIC_API_KEY,
-            timeout=60,
-            max_retries=2,
-            # The SDK's own spans nest under ours. Pin metadata-only so an environment variable
-            # can never switch on prompt and completion capture (telemetry carries no content).
-            open_telemetry={"traces": {"content_mode": "metadata_only"}},
-        )
+        self.client = anthropic_client()
         self.model = settings.ANTHROPIC_MODEL
         self.effort = settings.ANTHROPIC_EFFORT
         self.input_price_per_mtok = settings.ANTHROPIC_INPUT_PRICE_PER_MTOK
