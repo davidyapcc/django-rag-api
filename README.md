@@ -25,6 +25,7 @@ Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github
 - **Web demo:** a server-rendered UI (Django templates + HTMX) with one-click **Guest** accounts that expire after 24 hours, **Sample documents** with suggested questions, and answers that expand to show the cited chunks and what the question cost.
 - **Demo budget and Allowance:** a global cap on LLM spend per UTC day (`DEMO_DAILY_BUDGET_USD`, default USD 0.50), and each Owner's daily share of it (`ALLOWANCE_DAILY_USD`, default USD 0.10; `GUEST_ALLOWANCE_DAILY_USD`, USD 0.05 for Guests), so one person can't use up the demo for everyone. Once either is reached, new questions and uploads are declined until the next UTC day, through both the UI and the API.
 - **Offline mode:** `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake` swap in deterministic local providers, so tests, CI and both evals need no API key.
+- **Answer fallback (optional):** `LLM_FALLBACK_PROVIDER=anthropic` has Claude answer `/ask` when `LLM_PROVIDER` fails (a spend limit, an outage), with the same prompt, fencing and verified citations, priced at Claude's rates ([ADR 0011](docs/adr/0011-claude-answers-when-the-chat-provider-fails.md)).
 - **Embeddings from a second vendor (optional):** `EMBEDDING_PROVIDER=cloudflare` embeds with Cloudflare Workers AI (`@cf/baai/bge-m3`, free daily allocation) while `LLM_PROVIDER` keeps writing the answers, so semantic retrieval no longer needs an OpenAI key ([ADR 0010](docs/adr/0010-embeddings-from-a-second-vendor-padded-to-the-column.md)).
 
 ## Architecture
@@ -59,7 +60,8 @@ flowchart LR
 | Agent models: Claude and Fake tool-calling adapters | `rag/agent_models.py` |
 | LangChain chat models: `ChatAnthropic` and the session adapter | `rag/langchain_models.py` |
 | Push-queue task backend & QStash signature checks | `apps/documents/qstash.py` |
-| Provider interface + OpenAI, Fake and Cloudflare (embeddings only) implementations | `rag/providers.py` |
+| Provider interface + OpenAI, Fake and Cloudflare (embeddings only) implementations, and the answer fallback | `rag/providers.py` |
+| Claude as the fallback chat provider | `rag/claude_chat.py` |
 | Chunking, extraction, pricing, pipeline spans | `rag/` |
 | Tracing setup (off unless an OTLP endpoint is set) | `apps/core/tracing.py` |
 | Error tracking setup and scrubbing (off unless `SENTRY_DSN` is set) | `apps/core/errors.py` |
@@ -133,7 +135,7 @@ uv run python manage.py migrate
 uv run python manage.py runserver
 ```
 
-Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` in `.env` for real answers. For real embeddings without OpenAI, set `EMBEDDING_PROVIDER=cloudflare` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token with the Workers AI permissions). After switching who embeds, run `uv run python manage.py reembed --all`: vectors from different models can't be compared.
+Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` in `.env` for real answers. For real embeddings without OpenAI, set `EMBEDDING_PROVIDER=cloudflare` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token with the Workers AI permissions). After switching who embeds, run `uv run python manage.py reembed --all`: vectors from different models can't be compared. To have Claude answer when OpenAI fails, set `LLM_FALLBACK_PROVIDER=anthropic` with `ANTHROPIC_API_KEY`.
 
 ## Quality gates
 
@@ -282,6 +284,7 @@ CI runs this on every PR: `helm lint`, kubeconform against the Kubernetes schema
 - **A hand-written agent loop, not a framework.** The service's guarantees (Owner-bound tools, budget checks on every call, citations limited to what a tool returned, step limits, content-free spans) live in the loop, where a framework would hide them behind callbacks. Vendor adapters keep each model's transcript in its own shape. See [ADR 0007](docs/adr/0007-research-agent-owns-its-loop.md).
 - **A LangGraph runtime beside it, for comparison.** The same agent runs as a LangGraph graph with the same tools, guards and eval, so the framework's cost and benefit are measured rather than assumed. See [Agent runtimes compared](#agent-runtimes-compared) and [ADR 0009](docs/adr/0009-langgraph-runtime-beside-the-hand-written-loop.md).
 - **Provider interface.** OpenAI and the fake provider implement the same three methods (`embed`, `answer`, `rewrite`). Swapping to another vendor is one class plus one setting. Each provider owns its relevance cut-off because embedding models differ in scale.
+- **A second vendor answers when the first fails.** OpenAI's spend limit once failed every plain question while the Claude-run agent kept working. `LLM_FALLBACK_PROVIDER=anthropic` sends `answer` and `rewrite` to Claude when OpenAI raises, through one shared `JsonChat` base so both get the same prompts and checks, and each answer is priced by the vendor that wrote it. A spent OpenAI quota is no longer retried by the SDK, so the fallback starts at once. See [ADR 0011](docs/adr/0011-claude-answers-when-the-chat-provider-fails.md).
 - **Embeddings can come from a second vendor, padded to the column.** `EMBEDDING_PROVIDER` takes `embed` and the cut-off from one vendor and the answers from another, behind the same interface. Cloudflare's `bge-m3` returns 1024 numbers for a 1536 column, so its vectors are padded with zeros, which leaves cosine distance unchanged, rather than migrating the column and dropping every stored vector. See [ADR 0010](docs/adr/0010-embeddings-from-a-second-vendor-padded-to-the-column.md).
 - **Structured output plus server-side citation validation.** JSON-schema output removes brittle parsing, and filtering cited ids against what was actually retrieved means the API never returns a citation it can't back up.
 - **Spend tracked per day, in ledgers.** The Demo budget reads a `DailySpend` ledger and each Owner's Allowance an `OwnerDailySpend` ledger, rather than summing Queries and Documents, so deleting a Guest or a Document never hands budget back.

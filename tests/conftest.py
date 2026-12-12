@@ -13,6 +13,7 @@ _span_exporter = None
 def _fake_provider(settings):
     settings.LLM_PROVIDER = "fake"
     settings.EMBEDDING_PROVIDER = ""
+    settings.LLM_FALLBACK_PROVIDER = ""
     # Spend tests need a price, whatever a local .env sets.
     settings.EMBEDDING_PRICE_PER_MTOK = 0.02
     settings.AGENT_PROVIDER = "fake"
