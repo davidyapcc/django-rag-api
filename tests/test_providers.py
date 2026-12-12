@@ -9,7 +9,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from rag import providers
 from rag.pricing import chat_cost, embedding_cost
-from rag.providers import FakeProvider, OpenAIProvider, ProviderError, get_provider
+from rag.providers import CloudflareEmbeddings, FakeProvider, OpenAIProvider, ProviderError, get_provider
 from rag.types import ContextChunk, EarlierQuery, Usage
 
 
@@ -272,3 +272,156 @@ def test_openai_embed_failure_logs_status_and_code_but_no_message(openai_provide
     assert "status=429 code=some_limit type=requests" in caplog.text
     assert "error=OpenAIError" in caplog.text
     assert "secret text" not in caplog.text
+
+
+# Cloudflare Workers AI embeddings (ADR 0010): chat stays with LLM_PROVIDER.
+
+
+@pytest.fixture
+def cloudflare(settings):
+    settings.CLOUDFLARE_ACCOUNT_ID = "acct-test"
+    settings.CLOUDFLARE_API_TOKEN = "cf-test"
+    settings.EMBEDDING_DIM = 5
+    p = CloudflareEmbeddings()
+    p.client = MagicMock()
+    return p
+
+
+def _embeddings_response(*vectors, usage=7):
+    return SimpleNamespace(
+        model="bge-test",
+        data=[SimpleNamespace(index=i, embedding=list(v)) for i, v in enumerate(vectors)],
+        usage=SimpleNamespace(prompt_tokens=usage) if usage is not None else None,
+    )
+
+
+@pytest.mark.parametrize("missing", ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"])
+def test_cloudflare_requires_account_and_token(settings, missing):
+    settings.CLOUDFLARE_ACCOUNT_ID = "acct-test"
+    settings.CLOUDFLARE_API_TOKEN = "cf-test"
+    setattr(settings, missing, "")
+    with pytest.raises(ProviderError) as exc:
+        CloudflareEmbeddings()
+    assert exc.value.transient is False
+
+
+def test_cloudflare_calls_its_openai_compatible_endpoint(settings):
+    settings.CLOUDFLARE_ACCOUNT_ID = "acct-test"
+    settings.CLOUDFLARE_API_TOKEN = "cf-test"
+    client = CloudflareEmbeddings().client
+    assert str(client.base_url) == "https://api.cloudflare.com/client/v4/accounts/acct-test/ai/v1/"
+    assert client.api_key == "cf-test"
+
+
+def test_cloudflare_pads_vectors_to_the_column_size(cloudflare):
+    cloudflare.client.embeddings.create.return_value = _embeddings_response([3.0, 4.0], [1.0, 0.0])
+    result = cloudflare.embed(["a", "b"])
+    assert result.vectors == [[3.0, 4.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0]]
+    assert result.usage.input_tokens == 7
+    kwargs = cloudflare.client.embeddings.create.call_args.kwargs
+    assert kwargs == {"model": cloudflare.embedding_model, "input": ["a", "b"]}  # no `dimensions`
+
+
+def test_cloudflare_response_without_usage_or_index_keeps_request_order(cloudflare):
+    cloudflare.client.embeddings.create.return_value = SimpleNamespace(
+        model="bge-test",
+        data=[SimpleNamespace(index=None, embedding=[1.0]), SimpleNamespace(index=None, embedding=[2.0])],
+        usage=None,
+    )
+    result = cloudflare.embed(["a", "b"])
+    assert [v[0] for v in result.vectors] == [1.0, 2.0]
+    assert result.usage.input_tokens == 0
+
+
+@pytest.mark.parametrize(
+    "vectors",
+    [([1.0],), ([1.0], [2.0], [3.0]), ([1.0] * 6, [1.0])],
+    ids=["too few", "too many", "wider than the column"],
+)
+def test_cloudflare_response_that_does_not_fit_is_a_permanent_failure(cloudflare, vectors, caplog):
+    cloudflare.client.embeddings.create.return_value = _embeddings_response(*vectors)
+    with pytest.raises(ProviderError) as exc:
+        cloudflare.embed(["secret a", "secret b"])
+    assert exc.value.transient is False
+    assert "secret" not in caplog.text
+
+
+# 429 is permanent here: Cloudflare sends it when the daily allocation is spent (code 3036).
+@pytest.mark.parametrize(("status_code", "expected_transient"), [(401, False), (429, False), (503, True)])
+def test_cloudflare_embed_status_sets_transient(cloudflare, status_code, expected_transient, caplog):
+    response = MagicMock(status_code=status_code, headers={})
+    cloudflare.client.embeddings.create.side_effect = openai.APIStatusError(
+        "secret text", response=response, body=None
+    )
+    with pytest.raises(ProviderError) as exc:
+        cloudflare.embed(["secret text"])
+    assert exc.value.transient is expected_transient
+    assert f"cloudflare embedding failed status={status_code}" in caplog.text
+    assert "secret text" not in caplog.text
+
+
+def test_cloudflare_embed_is_a_content_free_genai_span(spans, cloudflare):
+    cloudflare.embedding_model = "bge-test"
+    cloudflare.client.embeddings.create.return_value = _embeddings_response([1.0, 0.0])
+    cloudflare.embed(["secret question"])
+    (span,) = spans.get_finished_spans()
+    assert span.name == "embeddings bge-test"
+    assert span.attributes["gen_ai.provider.name"] == "cloudflare"
+    assert span.attributes["gen_ai.usage.input_tokens"] == 7
+    assert span.attributes["gen_ai.embeddings.dimension.count"] == 2  # the model's size, before padding
+    assert "secret" not in f"{span.name} {dict(span.attributes or {})}"
+
+
+@pytest.fixture
+def split_provider(settings):
+    """LLM_PROVIDER=fake for chat, EMBEDDING_PROVIDER=cloudflare with a stubbed client that returns
+    FakeProvider's lexical vectors at a smaller size than the column."""
+    settings.CLOUDFLARE_ACCOUNT_ID = "acct-test"
+    settings.CLOUDFLARE_API_TOKEN = "cf-test"
+    settings.CLOUDFLARE_MAX_DISTANCE = 0.95
+    settings.EMBEDDING_PROVIDER = "cloudflare"
+    providers._build.cache_clear()
+    provider = get_provider()
+    small = FakeProvider(dim=64)
+    provider.embedder.client = MagicMock()
+    provider.embedder.client.embeddings.create.side_effect = lambda model, input: _embeddings_response(
+        *small.embed(input).vectors
+    )
+    return provider
+
+
+def test_embedding_provider_splits_embeddings_from_chat(split_provider, settings):
+    assert split_provider.name == "fake+cloudflare"
+    assert split_provider.max_distance == settings.CLOUDFLARE_MAX_DISTANCE
+    assert len(split_provider.embed(["coffee grind"]).vectors[0]) == settings.EMBEDDING_DIM
+    answer = split_provider.answer("coffee?", [ContextChunk(2, "b", "Coffee needs hot water.")])
+    assert (answer.model, answer.cited_chunk_ids) == ("fake", [2])
+    assert split_provider.rewrite("and why?", [EarlierQuery("grind?", "Coarse.")]).model == "fake"
+    split_provider.embedder.client.embeddings.create.assert_called_once()
+
+
+def test_unknown_embedding_provider(settings):
+    settings.EMBEDDING_PROVIDER = "nope"
+    providers._build.cache_clear()
+    with pytest.raises(ProviderError):
+        get_provider()
+
+
+@pytest.mark.django_db
+def test_padded_cloudflare_vectors_are_retrieved_by_the_vector_gate(split_provider, user, other_user):
+    from apps.core import budget
+    from apps.documents.models import Chunk, Document
+    from apps.documents.services import Upload, ingest
+    from apps.qa.services import retrieve
+
+    assert budget._paid()  # a real vendor is in play, so the Demo budget and Allowance apply
+    doc = ingest(user, Upload("coffee.txt", "text/plain", b"A French press needs a coarse grind."))
+    ingest(other_user, Upload("coffee.txt", "text/plain", b"A French press needs a coarse grind."))
+    assert doc.status == Document.Status.READY
+    assert Chunk.objects.filter(document=doc, embedding__isnull=False).count() == doc.chunk_count
+
+    # "zzz" matches no text, so only the vector gate can find the Chunk.
+    vector = split_provider.embed(["french press grind"]).vectors[0]
+    hits = retrieve(user, "zzz", vector, top_k=5, max_distance=split_provider.max_distance)
+    assert [h.chunk.document_id for h in hits] == [doc.pk]  # and never the other Owner's copy
+    assert hits[0].distance is not None and hits[0].distance < 0.5

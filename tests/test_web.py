@@ -128,8 +128,12 @@ def test_provider_errors_are_friendly(guest_client, monkeypatch):
     def boom(self, *a):
         raise ProviderError("down")
 
+    press = SimpleUploadedFile("press.txt", b"A French press needs a coarse grind.")
+    guest_client.post("/app/documents/upload/", {"file": press})
+    monkeypatch.setattr(providers.FakeProvider, "answer", boom)
+    assert b"unavailable" in guest_client.post("/app/ask/", {"question": "French press grind?"}).content
+    # Embeddings down: uploads fail, while /ask falls back to keyword search (test_qa.py).
     monkeypatch.setattr(providers.FakeProvider, "embed", boom)
-    assert b"unavailable" in guest_client.post("/app/ask/", {"question": "q"}).content
     resp = guest_client.post("/app/documents/upload/", {"file": SimpleUploadedFile("t.txt", b"Hi.")})
     assert b"unavailable" in resp.content
     assert b"unavailable" in guest_client.post("/app/documents/samples/").content

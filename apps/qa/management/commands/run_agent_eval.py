@@ -5,6 +5,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from apps.qa.agent import RUNTIMES
 from evals.agent_runner import run_agent_eval
+from rag.providers import get_provider
 
 # Floors (and one ceiling) the agent must clear. expected_tool_rate is reported only.
 MIN_THRESHOLDS = {
@@ -24,8 +25,8 @@ COMPARED += ["p95_latency_ms", "cost_usd"]
 
 class Command(BaseCommand):
     help = (
-        "Run the agent golden-question eval against AGENT_PROVIDER (embeddings from LLM_PROVIDER) on "
-        "one runtime or both. Exits non-zero on regression."
+        "Run the agent golden-question eval against AGENT_PROVIDER (embeddings from EMBEDDING_PROVIDER, "
+        "or LLM_PROVIDER if that is empty) on one runtime or both. Exits non-zero on regression."
     )
 
     def add_arguments(self, parser):
@@ -46,7 +47,7 @@ class Command(BaseCommand):
             summary |= {
                 "agent_runtime": runtime,
                 "agent_provider": settings.AGENT_PROVIDER,
-                "llm_provider": settings.LLM_PROVIDER,
+                "llm_provider": get_provider().name,  # who embeds the searches
             }
             if options["verbose_cases"]:
                 self.stdout.write(f"[{runtime}]")
