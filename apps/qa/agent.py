@@ -33,7 +33,7 @@ from rag.tracing import set_attributes, stage
 from rag.types import Usage
 
 from .models import AgentRun
-from .services import NO_ANSWER, DocumentNotReadyError, retrieve
+from .services import NO_ANSWER, DocumentNotReadyError, search
 
 logger = logging.getLogger(__name__)
 
@@ -271,9 +271,11 @@ class _Run:
             self.embedding_tokens += embedded.usage.input_tokens
             self.charge(embedding_cost(embedded.usage))
             vector, max_distance = embedded.vectors[0], provider.max_distance
-        hits = retrieve(
+        retrieval = search(
             self.owner, args.query, vector, args.top_k or settings.RAG_TOP_K, max_distance, document_ids
         )
+        self.charge(retrieval.rerank_cost_usd)
+        hits = retrieval.hits
         for h in hits:
             self.seen[h.chunk.pk] = None
         content = "\n\n".join(_fence(h.chunk) for h in hits) or "No matching chunks."

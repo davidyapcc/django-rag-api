@@ -104,6 +104,21 @@ def test_budget_not_enforced_for_free_provider(settings, user):
     budget.ensure_available(user)  # fake provider costs nothing: no cap
 
 
+def test_budget_enforced_when_only_the_reranker_is_paid(settings, user):
+    settings.DEMO_DAILY_BUDGET_USD = 0.01
+    settings.RERANK_PROVIDER = "cloudflare"
+    DailySpend.objects.create(day=timezone.now().date(), cost_usd=Decimal("5"))
+    with pytest.raises(BudgetExceededError):
+        budget.ensure_available(user)
+
+
+def test_budget_not_enforced_for_the_offline_reranker(settings, user):
+    settings.DEMO_DAILY_BUDGET_USD = 0.01
+    settings.RERANK_PROVIDER = "fake"
+    DailySpend.objects.create(day=timezone.now().date(), cost_usd=Decimal("5"))
+    budget.ensure_available(user)
+
+
 def test_budget_disabled_when_zero(settings, paid_provider, user):
     settings.DEMO_DAILY_BUDGET_USD = 0
     DailySpend.objects.create(day=timezone.now().date(), cost_usd=Decimal("5"))

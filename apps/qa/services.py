@@ -2,7 +2,8 @@
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import cast
 
 from django.conf import settings
@@ -13,6 +14,7 @@ from apps.core import budget
 from apps.documents.models import Chunk, Document
 from rag.pricing import embedding_cost
 from rag.providers import LLMProvider, ProviderError, get_provider
+from rag.rerank import get_reranker
 from rag.tracing import set_attributes, stage
 from rag.types import AnswerResult, ContextChunk, EarlierQuery, RewriteResult, Usage
 
@@ -67,6 +69,16 @@ class RetrievedChunk:
     score: float  # reciprocal rank fusion; higher is better
     distance: float | None  # set when the Chunk passed the vector gate
     text_coverage: float | None  # set when the Chunk passed the full-text gate
+    rerank_score: float | None = None  # set when a reranker scored the Chunk (ADR 0012)
+
+
+@dataclass(frozen=True)
+class Retrieval:
+    """What `search` found: the Chunks in their final order, and what ordering them cost."""
+
+    hits: list[RetrievedChunk]
+    reranked: bool = False
+    rerank_cost_usd: Decimal = Decimal(0)
 
 
 def _vector_gate(owner, question_vector, top_k, max_distance, document_ids) -> list[tuple[int, float]]:
@@ -124,6 +136,50 @@ def retrieve(
         for pk in best
         if pk in chunks
     ]
+
+
+def search(
+    owner,
+    question: str,
+    question_vector: list[float] | None,
+    top_k: int,
+    max_distance: float,
+    document_ids: list[int] | None = None,
+) -> Retrieval:
+    """`retrieve`, then the reranker when RERANK_PROVIDER names one (ADR 0012). `/ask` and the
+    agent's search both come through here.
+
+    With a reranker, `retrieve` returns up to RERANK_CANDIDATES Chunks instead of `top_k`, the
+    reranker scores each against the question, and the best `top_k` by that score are kept. The
+    gates still decide what is relevant: a reranker never adds a Chunk, and no candidates still
+    means the caller Abstains. If the reranker is misconfigured or its call fails, the fused order
+    stands, so reranking can slow a question down but never fail it.
+
+    The caller has already called `budget.ensure_available`; it records `rerank_cost_usd` with the
+    rest of what the question cost."""
+    try:
+        reranker = get_reranker()
+    except ProviderError:
+        reranker = None  # logged where it was raised
+    if reranker is None:
+        return Retrieval(retrieve(owner, question, question_vector, top_k, max_distance, document_ids))
+
+    pool_size = max(top_k, settings.RERANK_CANDIDATES)
+    pool = retrieve(owner, question, question_vector, pool_size, max_distance, document_ids)
+    if len(pool) < 2:
+        return Retrieval(pool)  # nothing to order
+    with stage("retrieve.rerank", llm__provider=reranker.name, candidate_count=len(pool)) as span:
+        try:
+            result = reranker.rerank(question, [hit.chunk.text for hit in pool])
+            if len(result.scores) != len(pool):
+                raise ProviderError("reranker scored a different number of texts", transient=False)
+        except ProviderError as exc:
+            logger.warning("rerank failed (%s), keeping the fused order", type(exc).__name__)
+            set_attributes(span, reranked=False)
+            return Retrieval(pool[:top_k])
+        set_attributes(span, reranked=True, cost_usd=float(result.cost_usd))
+    hits = [replace(pool[i], rerank_score=result.scores[i]) for i in result.order()[:top_k]]
+    return Retrieval(hits, reranked=True, rerank_cost_usd=result.cost_usd)
 
 
 def ask(
@@ -217,10 +273,12 @@ def _ask(
             vector, embedding_usage = embedded.vectors[0], embedded.usage
         set_attributes(span, llm__embedding_tokens=embedding_usage.input_tokens)
     with stage("ask.retrieve", top_k=top_k, max_distance=provider.max_distance) as span:
-        hits = retrieve(owner, search_question, vector, top_k, provider.max_distance, document_ids)
+        retrieval = search(owner, search_question, vector, top_k, provider.max_distance, document_ids)
+        hits = retrieval.hits
         set_attributes(
             span,
             retrieved_count=len(hits),
+            reranked=retrieval.reranked,
             vector_count=sum(h.distance is not None for h in hits),
             text_count=sum(h.text_coverage is not None for h in hits),
             min_distance=min((h.distance for h in hits if h.distance is not None), default=None),
@@ -257,7 +315,10 @@ def _ask(
         input_tokens=chat_usage.input_tokens,
         output_tokens=chat_usage.output_tokens,
         embedding_tokens=embedding_usage.input_tokens,
-        cost_usd=result.cost_usd + (rewrite.cost_usd if rewrite else 0) + embedding_cost(embedding_usage),
+        cost_usd=result.cost_usd
+        + (rewrite.cost_usd if rewrite else 0)
+        + embedding_cost(embedding_usage)
+        + retrieval.rerank_cost_usd,
         latency_ms=int((time.monotonic() - started) * 1000),
     )
     query.cited_chunks.set(cited)

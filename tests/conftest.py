@@ -4,7 +4,7 @@ from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APIClient
 
-from rag import agent_models, providers
+from rag import agent_models, providers, rerank
 
 _span_exporter = None
 
@@ -14,6 +14,7 @@ def _fake_provider(settings):
     settings.LLM_PROVIDER = "fake"
     settings.EMBEDDING_PROVIDER = ""
     settings.LLM_FALLBACK_PROVIDER = ""
+    settings.RERANK_PROVIDER = ""
     # Spend tests need a price, whatever a local .env sets.
     settings.EMBEDDING_PRICE_PER_MTOK = 0.02
     settings.AGENT_PROVIDER = "fake"
@@ -26,10 +27,12 @@ def _fake_provider(settings):
     }
     providers._build.cache_clear()
     agent_models._build.cache_clear()
+    rerank._build.cache_clear()
     cache.clear()  # throttling state
     yield
     providers._build.cache_clear()
     agent_models._build.cache_clear()
+    rerank._build.cache_clear()
 
 
 @pytest.fixture

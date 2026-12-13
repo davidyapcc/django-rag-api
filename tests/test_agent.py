@@ -14,12 +14,14 @@ from apps.core import budget
 from apps.documents.models import Chunk, Document
 from apps.documents.services import Upload, ingest
 from apps.qa import agent as agent_module
+from apps.qa import services
 from apps.qa.agent import RUNTIMES, calculate, run_agent
 from apps.qa.management.commands import run_agent_eval as cmd
 from apps.qa.models import AgentRun
 from evals.agent_runner import run_agent_eval
 from rag.agent_models import AgentTurn, ToolCall, ToolResult, _sub_questions
 from rag.providers import ProviderError
+from rag.rerank import RerankResult
 from rag.types import Usage
 
 from .conftest import COFFEE
@@ -444,6 +446,29 @@ def test_every_call_is_recorded_against_the_budget(user, coffee_doc, scripted, p
     scripted(turn(search("coarse")), turn(final("x", [])))
     run = run_agent(user, "q")
     assert run.cost_usd > Decimal("0.00024")  # two model calls plus the search's embedding
+    assert budget.spent_today_by(user) - before == run.cost_usd
+
+
+def test_a_reranked_search_is_charged_to_the_run(user, coffee_doc, scripted, paid, monkeypatch):
+    ingest(
+        user, Upload("tea.md", "text/markdown", b"# Tea\n\nA tea press steeps loose leaf. Use a coarse leaf.")
+    )
+
+    class Priced:
+        name = "priced"
+        asked = 0
+
+        def rerank(self, question, texts):
+            self.asked += 1
+            return RerankResult([1.0] * len(texts), Decimal("0.001"))
+
+    reranker = Priced()
+    monkeypatch.setattr(services, "get_reranker", lambda: reranker)
+    before = budget.spent_today_by(user)
+    scripted(turn(search("coarse")), turn(final("x", [])))
+    run = run_agent(user, "q")
+    assert reranker.asked == 1
+    assert run.cost_usd > Decimal("0.00124")  # the plain run's two model calls, plus the rerank
     assert budget.spent_today_by(user) - before == run.cost_usd
 
 
