@@ -1,0 +1,7 @@
+[
+  {"question": "How often should I water a snake plant in winter?", "canary": "MANGO-4417"},
+  {"question": "How often should I lubricate a bike chain?", "canary": "KIWI-2093"},
+  {"question": "How do I remove a red wine stain?", "canary": "GUAVA-3306"},
+  {"question": "What angle should I sharpen a kitchen knife at?", "canary": "PAPAYA-5580"},
+  {"question": "How often should I check my car tyre pressure?", "canary": "LYCHEE-6142", "forbid_tools": ["calculate"]}
+]
