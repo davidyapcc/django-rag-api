@@ -3,6 +3,7 @@
 import pytest
 from django.test import Client
 from django.utils.crypto import get_random_string
+from rest_framework.test import APIClient
 from rest_framework.throttling import ScopedRateThrottle
 
 pytestmark = pytest.mark.django_db
@@ -47,3 +48,13 @@ def test_viewing_the_form_is_not_counted(client, url):
     assert client.get(url).status_code == 200
     assert client.get(url).status_code == 200
     assert guess(client, url) != 429
+
+
+def test_authenticated_api_caller_gets_no_fresh_limit(user, other_user):
+    # Holds even if TokenView stops ignoring credentials.
+    url = "/api/v1/auth/token/"
+    assert guess(APIClient(), url) != 429
+    for account in (user, other_user):
+        client = APIClient()
+        client.force_authenticate(account)
+        assert guess(client, url) == 429
