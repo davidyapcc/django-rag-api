@@ -28,6 +28,9 @@ env = environ.Env(
     CLOUDFLARE_EMBEDDING_MODEL=(str, "@cf/baai/bge-m3"),
     # Relevance cut-off for that model (ADR 0003), measured on the eval corpus (ADR 0010).
     CLOUDFLARE_MAX_DISTANCE=(float, 0.6),
+    # WSGI name of the header a trusted edge proxy sets to the client's address, e.g.
+    # HTTP_CF_CONNECTING_IP behind Cloudflare. "" when there is none: a client could forge it.
+    CLIENT_IP_HEADER=(str, ""),
     # The research agent's tool-calling model: "fake" or "anthropic".
     AGENT_PROVIDER=(str, "fake"),
     AGENT_RUNTIME=(str, "loop"),
@@ -95,7 +98,10 @@ INSTALLED_APPS = [
     "apps.web",
 ]
 
+CLIENT_IP_HEADER = env("CLIENT_IP_HEADER")
+
 MIDDLEWARE = [
+    "apps.core.middleware.ClientIPMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
