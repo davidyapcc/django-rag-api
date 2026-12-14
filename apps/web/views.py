@@ -45,6 +45,9 @@ def start_guest(request: HttpRequest) -> HttpResponse:
 
 
 def signup(request: HttpRequest) -> HttpResponse:
+    if request.method == "POST" and not allowed(request, "register"):
+        messages.error(request, TOO_MANY)
+        return redirect("web:signup")
     form = SignUpForm(request.POST or None)
     if request.method == "POST" and form.is_valid():
         login(request, form.save(), backend="django.contrib.auth.backends.ModelBackend")

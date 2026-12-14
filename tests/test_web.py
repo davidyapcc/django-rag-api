@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client
 from django.utils import timezone
+from django.utils.crypto import get_random_string
 
 from apps.accounts.models import Guest
 from apps.core.models import DailySpend, OwnerDailySpend
@@ -179,6 +180,19 @@ def test_rate_limits(guest_client, monkeypatch):
     resp = Client().post("/guest/", follow=True)
     assert b"bit fast" in resp.content
     assert Guest.objects.count() == 1
+
+
+def test_signup_is_rate_limited(client, monkeypatch):
+    from rest_framework.throttling import ScopedRateThrottle
+
+    monkeypatch.setattr(ScopedRateThrottle, "THROTTLE_RATES", {"register": "1/hour"})
+    password = get_random_string(20)
+    form = {"username": "carol", "password1": password, "password2": password}
+    assert client.get("/signup/").status_code == 200  # viewing the form isn't counted
+    client.post("/signup/", form)
+    resp = Client().post("/signup/", {**form, "username": "dave"}, follow=True)
+    assert b"bit fast" in resp.content
+    assert not get_user_model().objects.filter(username="dave").exists()
 
 
 def test_history_counts_only_own_queries(guest_client, user):

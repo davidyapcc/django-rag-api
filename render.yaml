@@ -36,6 +36,9 @@ services:
         sync: false
       - key: ANTHROPIC_MODEL
         value: claude-haiku-5-5
+      # Render's edge is Cloudflare. Without this, a forged X-Forwarded-For resets rate limits.
+      - key: CLIENT_IP_HEADER
+        value: HTTP_CF_CONNECTING_IP
       - key: THROTTLE_AGENT
         value: 10/hour
       - key: WEB_CONCURRENCY
