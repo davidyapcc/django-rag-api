@@ -46,6 +46,10 @@ env = environ.Env(
     RAG_TOP_K=(int, 5),
     RAG_MAX_DISTANCE=(float, 0.75),
     RAG_MIN_TEXT_COVERAGE=(float, 0.6),
+    # Who reorders retrieved Chunks: "" (nobody), "cloudflare" (Workers AI) or "fake" (offline).
+    RERANK_PROVIDER=(str, ""),
+    CLOUDFLARE_RERANK_MODEL=(str, "@cf/baai/bge-reranker-base"),
+    RERANK_CANDIDATES=(int, 20),
     THROTTLE_ASK=(str, "30/hour"),
     THROTTLE_AGENT=(str, "10/hour"),
     THROTTLE_UPLOAD=(str, "20/day"),
@@ -207,6 +211,11 @@ RAG_TOP_K = env("RAG_TOP_K")
 RAG_MAX_DISTANCE = env("RAG_MAX_DISTANCE")
 # Full-text gate of hybrid retrieval: share of the question's terms a Chunk must contain (ADR 0004).
 RAG_MIN_TEXT_COVERAGE = env("RAG_MIN_TEXT_COVERAGE")
+# Reranking (ADR 0012): off unless RERANK_PROVIDER is set. The reranker scores the best
+# RERANK_CANDIDATES Chunks that passed the gates, and the best top_k by that score are kept.
+RERANK_PROVIDER = env("RERANK_PROVIDER")
+CLOUDFLARE_RERANK_MODEL = env("CLOUDFLARE_RERANK_MODEL")
+RERANK_CANDIDATES = env("RERANK_CANDIDATES")
 DEMO_DAILY_BUDGET_USD = env("DEMO_DAILY_BUDGET_USD")  # 0 disables the cap
 # Each Owner's share of the Demo budget per UTC day; 0 disables it.
 ALLOWANCE_DAILY_USD = env("ALLOWANCE_DAILY_USD")

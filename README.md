@@ -27,6 +27,7 @@ Built with Django, Django REST Framework, PostgreSQL + [pgvector](https://github
 - **Offline mode:** `LLM_PROVIDER=fake` and `AGENT_PROVIDER=fake` swap in deterministic local providers, so tests, CI and both evals need no API key.
 - **Answer fallback (optional):** `LLM_FALLBACK_PROVIDER=anthropic` has Claude answer `/ask` when `LLM_PROVIDER` fails (a spend limit, an outage), with the same prompt, fencing and verified citations, priced at Claude's rates ([ADR 0011](docs/adr/0011-claude-answers-when-the-chat-provider-fails.md)).
 - **Embeddings from a second vendor (optional):** `EMBEDDING_PROVIDER=cloudflare` embeds with Cloudflare Workers AI (`@cf/baai/bge-m3`, free daily allocation) while `LLM_PROVIDER` keeps writing the answers, so semantic retrieval no longer needs an OpenAI key ([ADR 0010](docs/adr/0010-embeddings-from-a-second-vendor-padded-to-the-column.md)).
+- **Reranking (optional, off by default):** `RERANK_PROVIDER=cloudflare` has a second model (`@cf/baai/bge-reranker-base` on Cloudflare Workers AI) score each retrieved chunk against the question and reorder them before the cut to `top_k`. It only orders chunks that already passed a retrieval gate, and if the call fails the original order stands ([ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md)).
 
 ## Architecture
 
@@ -62,6 +63,7 @@ flowchart LR
 | Push-queue task backend & QStash signature checks | `apps/documents/qstash.py` |
 | Provider interface + OpenAI, Fake and Cloudflare (embeddings only) implementations, and the answer fallback | `rag/providers.py` |
 | Claude as the fallback chat provider | `rag/claude_chat.py` |
+| Rerankers: Cloudflare and Fake (off unless `RERANK_PROVIDER` is set) | `rag/rerank.py` |
 | Chunking, extraction, pricing, pipeline spans | `rag/` |
 | Tracing setup (off unless an OTLP endpoint is set) | `apps/core/tracing.py` |
 | Error tracking setup and scrubbing (off unless `SENTRY_DSN` is set) | `apps/core/errors.py` |
@@ -135,7 +137,7 @@ uv run python manage.py migrate
 uv run python manage.py runserver
 ```
 
-Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` in `.env` for real answers. For real embeddings without OpenAI, set `EMBEDDING_PROVIDER=cloudflare` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token with the Workers AI permissions). After switching who embeds, run `uv run python manage.py reembed --all`: vectors from different models can't be compared. To have Claude answer when OpenAI fails, set `LLM_FALLBACK_PROVIDER=anthropic` with `ANTHROPIC_API_KEY`.
+Set `LLM_PROVIDER=openai` and `OPENAI_API_KEY` in `.env` for real answers. For real embeddings without OpenAI, set `EMBEDDING_PROVIDER=cloudflare` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token with the Workers AI permissions). After switching who embeds, run `uv run python manage.py reembed --all`: vectors from different models can't be compared. To have Claude answer when OpenAI fails, set `LLM_FALLBACK_PROVIDER=anthropic` with `ANTHROPIC_API_KEY`. To rerank retrieved chunks, set `RERANK_PROVIDER=cloudflare`, which uses the same Cloudflare account and token.
 
 ## Quality gates
 
@@ -159,8 +161,20 @@ CI (GitHub Actions) runs all of these against a real pgvector Postgres service, 
 | `citation_precision` | cited chunks come from the right document | ≥ 0.90 |
 | `answer_keyword_rate` | answer contains the expected facts | ≥ 0.75 |
 | `abstain_rate` | unanswerable questions get no citations | 1.00 |
+| `answer_first_rate` | the first retrieved chunk is one that holds the answer | reported |
+| `answer_mrr` | mean reciprocal rank of the first retrieved chunk that holds the answer | reported |
 
 CI runs it with the offline provider, so a change to chunking, retrieval or the relevance cut-off that hurts quality fails the build. Run it with `LLM_PROVIDER=openai` to measure the real model and tune `RAG_MAX_DISTANCE`, or with `LLM_PROVIDER=fake EMBEDDING_PROVIDER=cloudflare` to measure Cloudflare's embeddings and tune `CLOUDFLARE_MAX_DISTANCE` for free. Each run reports its own cost.
+
+The four gated metrics look at documents, and the corpus is 6 chunks against a `top_k` of 5, so they can't see the order of the retrieved chunks. The two reported metrics can, and `--distractors` also ingests three documents on nearby subjects (`evals/distractors/`) so that 12 chunks compete. To measure what the reranker does, run the eval with and without it and compare `answer_first_rate` and `answer_mrr`:
+
+```bash
+export LLM_PROVIDER=fake EMBEDDING_PROVIDER=cloudflare    # plus the Cloudflare account id and token
+RERANK_PROVIDER= uv run python manage.py run_eval --distractors --verbose-cases             # before
+RERANK_PROVIDER=cloudflare uv run python manage.py run_eval --distractors --verbose-cases   # after
+```
+
+A run with `--distractors` is not gated, since the thresholds were tuned on the corpus alone. When a reranker is set, `run_eval` first makes one test call to it and stops if that fails: a failed rerank keeps the fused order, which would otherwise be measured under the reranker's name. A later call can still fail (a spent daily allocation, a timeout), so the summary also counts `reranked_cases` and `rerank_failed_cases`: the numbers are the reranker's only when `rerank_failed_cases` is 0. A question in neither count had fewer than two chunks to order. Both runs stay inside Cloudflare's free daily allocation. The reranker has not been measured live yet ([ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md)).
 
 ### The agent eval
 
@@ -286,6 +300,7 @@ CI runs this on every PR: `helm lint`, kubeconform against the Kubernetes schema
 - **Provider interface.** OpenAI and the fake provider implement the same three methods (`embed`, `answer`, `rewrite`). Swapping to another vendor is one class plus one setting. Each provider owns its relevance cut-off because embedding models differ in scale.
 - **A second vendor answers when the first fails.** OpenAI's spend limit once failed every plain question while the Claude-run agent kept working. `LLM_FALLBACK_PROVIDER=anthropic` sends `answer` and `rewrite` to Claude when OpenAI raises, through one shared `JsonChat` base so both get the same prompts and checks, and each answer is priced by the vendor that wrote it. A spent OpenAI quota is no longer retried by the SDK, so the fallback starts at once. See [ADR 0011](docs/adr/0011-claude-answers-when-the-chat-provider-fails.md).
 - **Embeddings can come from a second vendor, padded to the column.** `EMBEDDING_PROVIDER` takes `embed` and the cut-off from one vendor and the answers from another, behind the same interface. Cloudflare's `bge-m3` returns 1024 numbers for a 1536 column, so its vectors are padded with zeros, which leaves cosine distance unchanged, rather than migrating the column and dropping every stored vector. See [ADR 0010](docs/adr/0010-embeddings-from-a-second-vendor-padded-to-the-column.md).
+- **A reranker that orders, never gates.** The optional reranker scores only chunks that already passed a retrieval gate and never drops one for a low score, so relevance still has one owner (the gates) and abstaining is unchanged. It is off by default, and a failed rerank falls back to the fused order rather than failing the question. See [ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md).
 - **Structured output plus server-side citation validation.** JSON-schema output removes brittle parsing, and filtering cited ids against what was actually retrieved means the API never returns a citation it can't back up.
 - **Spend tracked per day, in ledgers.** The Demo budget reads a `DailySpend` ledger and each Owner's Allowance an `OwnerDailySpend` ledger, rather than summing Queries and Documents, so deleting a Guest or a Document never hands budget back.
 - **Allowance per day, not per month.** It shares the Demo budget's window: a monthly per-user cap wouldn't stop one Owner using up today's shared budget, and Guests only live 24 hours. Registering again gets a fresh Allowance, so the Demo budget stays the real backstop; the Allowance is about fairness.

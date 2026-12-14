@@ -1,11 +1,20 @@
+import json
 from types import SimpleNamespace
 
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
+from apps.documents.models import Chunk
+from apps.documents.services import Upload, ingest
+from apps.qa import services
 from apps.qa.management.commands import run_eval as cmd
-from evals.runner import run_eval
+from evals import runner
+from evals.runner import _answer_rank, run_eval
+from rag.providers import ProviderError
+from rag.rerank import RerankResult
+
+from .conftest import COFFEE
 
 pytestmark = pytest.mark.django_db
 
@@ -38,3 +47,109 @@ def test_command_fails_on_regression(monkeypatch):
     monkeypatch.setitem(cmd.THRESHOLDS, "retrieval_hit_rate", 1.01)
     with pytest.raises(CommandError):
         call_command("run_eval")
+
+
+# --- chunk order (ADR 0012): reported, never gated ---------------------------------------------
+
+
+def test_eval_reports_where_the_answer_chunk_ranks():
+    report = run_eval()
+    ranked = [c for c in report.cases if c.answer_rank is not None]
+    answerable = [c for c in report.cases if c.abstained is None]
+    assert ranked and len(ranked) == len(answerable)  # each answerable question has an answer chunk
+    summary = report.as_dict()
+    assert 0 < summary["answer_mrr"] <= 1
+    assert summary["answer_first_rate"] <= summary["answer_mrr"]
+
+
+def test_answer_rank_is_the_position_of_the_first_chunk_holding_every_phrase(user):
+    doc = ingest(user, Upload("coffee.md", "text/markdown", COFFEE))
+    holder = Chunk.objects.get(document=doc).pk
+    assert _answer_rank([holder + 1, holder], doc.pk, ["Coarse grind", "french press"]) == 2
+    assert _answer_rank([holder + 1], doc.pk, ["coarse grind"]) == 0  # the answer was not retrieved
+    assert _answer_rank([holder], doc.pk, ["espresso"]) is None  # no chunk to look for
+
+
+def test_distractors_are_ingested_only_when_asked(monkeypatch):
+    titles = []
+    real = runner.ingest
+
+    def recording(owner, upload):
+        titles.append(upload.title)
+        return real(owner, upload)
+
+    monkeypatch.setattr(runner, "ingest", recording)
+    run_eval()
+    assert len(titles) == 3
+    run_eval(distractors=True)
+    assert len(titles) == 3 + 6
+    assert "tea-brewing.md" in titles
+
+
+def test_command_measures_with_distractors_without_gating(monkeypatch, capsys):
+    monkeypatch.setitem(cmd.THRESHOLDS, "retrieval_hit_rate", 1.01)  # would fail a gated run
+    call_command("run_eval", "--distractors", "--verbose-cases")
+    out = capsys.readouterr().out
+    assert '"distractors": true' in out
+    assert '"reranker": "none"' in out
+    assert "reranked_cases" not in out  # nothing to count without a reranker
+    assert "[answer chunk at " in out
+    assert "not gated" in out
+
+
+def test_command_fails_when_the_reranker_is_misconfigured(settings):
+    # A broken reranker keeps the fused order without failing a question, so the eval would
+    # report that order under the reranker's name.
+    settings.RERANK_PROVIDER = "cloudflare"
+    settings.CLOUDFLARE_ACCOUNT_ID = ""
+    settings.CLOUDFLARE_API_TOKEN = ""
+    with pytest.raises(CommandError, match="reranker is not working"):
+        call_command("run_eval", "--distractors")
+
+
+def test_command_fails_when_the_rerank_call_fails(monkeypatch):
+    class Broken:
+        name = "broken"
+
+        def rerank(self, question, texts):
+            raise ProviderError("rerank failed")
+
+    monkeypatch.setattr(cmd, "get_reranker", Broken)
+    with pytest.raises(CommandError, match="reranker is not working"):
+        call_command("run_eval", "--distractors")
+
+
+def _summary(out: str) -> dict:
+    return json.loads(out[out.index('{\n  "cases"') : out.rindex("}") + 1])
+
+
+def test_command_names_the_reranker_and_counts_what_it_ordered(settings, capsys):
+    settings.RERANK_PROVIDER = "fake"
+    call_command("run_eval", "--distractors")
+    summary = _summary(capsys.readouterr().out)
+    assert summary["reranker"] == "fake"
+    assert 0 < summary["reranked_cases"] <= summary["cases"]
+    assert summary["rerank_failed_cases"] == 0
+
+
+def test_command_counts_the_reranks_that_fail_after_the_test_call(monkeypatch, capsys):
+    # The test call passes, then every question's rerank fails and keeps the fused order.
+    class FailsLater:
+        name = "fails-later"
+        calls = 0
+
+        def rerank(self, question, texts):
+            self.calls += 1
+            if self.calls > 1:
+                raise ProviderError("rerank failed")
+            return RerankResult([0.0] * len(texts))
+
+    reranker = FailsLater()
+    monkeypatch.setattr(cmd, "get_reranker", lambda: reranker)
+    monkeypatch.setattr(services, "get_reranker", lambda: reranker)
+    call_command("run_eval", "--distractors", "--verbose-cases")
+    out = capsys.readouterr().out
+    summary = _summary(out)
+    assert summary["reranked_cases"] == 0
+    assert summary["rerank_failed_cases"] > 0
+    assert "[rerank failed]" in out

@@ -25,6 +25,11 @@ class Query(models.Model):
     latency_ms = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    # Not columns: how reranking went (ADR 0012). `ask` sets them on the Query it returns, so the
+    # eval can count them; they stay None on a Query loaded from the database.
+    reranked: bool | None = None
+    rerank_failed: bool | None = None
+
     class Meta:
         ordering = ["-created_at"]
         verbose_name_plural = "queries"
