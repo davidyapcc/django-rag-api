@@ -331,6 +331,7 @@ def test_the_model_is_warned_before_its_last_step_and_late_tool_calls_do_not_run
     assert run.status == AgentRun.Status.STEP_LIMIT
     assert model.session.reminders == [agent_module.LAST_STEP]  # sent once, after step 2's results
     assert [s["step"] for s in run.steps] == [1, 2]  # step 3 asked for a tool nobody could read
+    assert [s["repeated"] for s in run.steps] == [False, True]  # the same call again: not run twice
 
 
 def test_a_warned_model_can_still_answer_on_its_last_step(user, scripted, settings):
@@ -376,6 +377,107 @@ def test_a_model_that_stops_without_final_answer_is_reminded_once(user, scripted
     assert run.status == AgentRun.Status.ANSWERED
     assert run.answer == "Coarse, I think."
     assert run.cited_chunks.count() == 0
+
+
+# --- repeated tool calls (ADR 0013) -----------------------------------------------------------
+
+
+def test_a_repeated_tool_call_is_not_run_again(user, coffee_doc, scripted, monkeypatch):
+    from rag.providers import FakeProvider
+
+    embedded = []
+    real = FakeProvider.embed
+
+    def counting(self, texts):
+        embedded.append(texts)
+        return real(self, texts)
+
+    monkeypatch.setattr(FakeProvider, "embed", counting)
+    model = scripted(
+        turn(search("French press coarse grind")),
+        turn(search("French press coarse grind", 1), search("water temperature", 2)),
+        turn(final("Coarse.", [])),
+    )
+    run = run_agent(user, "grind?")
+    first, again, other = model.session.results
+    assert "coarse grind" in first.content
+    # The model is pointed back to the Step that holds the result, and it is not an error.
+    assert again.content == agent_module.REPEATED.format(step=1) and not again.is_error
+    assert other.content != again.content
+    assert len(embedded) == 2  # the repeat embedded nothing, so it cost nothing
+    assert [(s["step"], s["repeated"]) for s in run.steps] == [(1, False), (2, True), (2, False)]
+    assert run.steps[1]["result_count"] == 0 and not run.steps[1]["is_error"]
+    assert run.status == AgentRun.Status.ANSWERED
+
+
+def test_only_the_same_call_that_already_worked_is_a_repeat(user, coffee_doc, scripted):
+    model = scripted(
+        turn(
+            call("calculate", 0, expression="1 / 0"),
+            call("calculate", 1, expression="1 / 0"),  # it failed, so it may be tried again
+            call("calculate", 2, expression="2 + 2"),
+            call("calculate", 3, expression="2 + 3"),  # other arguments
+            call("read_chunks", 4, document_id=coffee_doc.pk, start_index=0, count=None),
+            call("read_chunks", 5, document_id=coffee_doc.pk, start_index=0),  # the default left out
+        ),
+        turn(final("ok", [])),
+    )
+    run = run_agent(user, "q")
+    results = model.session.results
+    assert [r.content for r in results[:4]] == ["division by zero", "division by zero", "4", "5"]
+    assert results[4].content.startswith("<chunk id=")
+    assert results[5].content == agent_module.REPEATED.format(step=1)
+    assert [s["repeated"] for s in run.steps] == [False, False, False, False, False, True]
+    assert [s["is_error"] for s in run.steps] == [True, True, False, False, False, False]
+
+
+def test_a_call_that_found_nothing_may_be_run_again(user, scripted):
+    def ingest_then_search(results):
+        # Ingestion is asynchronous (ADR 0006): a Document can become ready while a run reads.
+        ingest(user, Upload("coffee.md", "text/markdown", COFFEE))
+        return turn(search("French press coarse grind", 1))(results)
+
+    model = scripted(
+        turn(search("French press coarse grind")), ingest_then_search, turn(final("Coarse.", []))
+    )
+    run = run_agent(user, "grind?")
+    empty, found = model.session.results
+    assert empty.content == "No matching chunks."
+    assert "coarse grind" in found.content
+    assert [s["repeated"] for s in run.steps] == [False, False]
+
+
+def test_a_repeat_still_counts_toward_the_tool_call_limit(user, scripted, settings):
+    settings.AGENT_MAX_TOOL_CALLS = 2
+    model = scripted(
+        turn(*[call("calculate", i, expression="1 + 1") for i in range(3)]), turn(final("2", []))
+    )
+    run = run_agent(user, "q")
+    assert [s["repeated"] for s in run.steps] == [False, True]
+    assert model.session.results[2].content == agent_module.TOOL_LIMIT
+
+
+def test_api_reports_repeats_and_still_reads_runs_saved_before_the_check(auth_api, user, scripted):
+    scripted(
+        turn(call("calculate", expression="1 + 1")),
+        turn(call("calculate", 1, expression="1 + 1")),
+        turn(final("2", [])),
+    )
+    body = auth_api.post("/api/v1/agent/runs/", {"question": "q"}, format="json").json()
+    assert [s["repeated"] for s in body["steps"]] == [False, True]
+
+    old = AgentRun.objects.get(pk=body["id"])
+    old.steps = [{k: v for k, v in s.items() if k != "repeated"} for s in old.steps]
+    old.save()
+    steps = auth_api.get(f"/api/v1/agent/runs/{old.pk}/").json()["steps"]
+    assert [s["repeated"] for s in steps] == [False, False]
+
+
+def test_agent_eval_reports_the_share_of_repeated_tool_calls(scripted):
+    # The scripted session is shared by the eval's runs: the first searches, repeats itself and
+    # answers, and every later run answers at once. Two tool calls, one of them a repeat.
+    scripted(turn(search("coffee")), turn(search("coffee", 1)), turn(final("x", [])))
+    assert run_agent_eval().as_dict()["tool_repeat_rate"] == 0.5
 
 
 # --- budget ----------------------------------------------------------------------------------
@@ -485,6 +587,7 @@ def test_agent_spans_follow_genai_conventions_and_carry_no_content(spans, auth_a
     assert root.attributes["agent_run.tool_calls"] == 2
     tool = by_name["execute_tool search_documents"]
     assert tool.attributes["gen_ai.tool.name"] == "search_documents"
+    assert tool.attributes["tool.repeated"] is False
     assert tool.parent.span_id == root.context.span_id
     assert by_name["agent.step"].parent.span_id == root.context.span_id
     text = _all_span_text(spans).lower()
@@ -539,6 +642,7 @@ def test_agent_eval_meets_thresholds():
         assert summary[metric] >= floor, (metric, summary)
     for metric, ceiling in cmd.MAX_THRESHOLDS.items():
         assert summary[metric] <= ceiling, (metric, summary)
+    assert summary["tool_repeat_rate"] == 0  # the fake searches once per sub-question
 
 
 def test_agent_eval_command(capsys, runtime):
@@ -552,6 +656,7 @@ def test_agent_eval_command_compares_both_runtimes(capsys):
     call_command("run_agent_eval", "--runtime", "both")
     out = capsys.readouterr().out
     assert "| metric | loop | langgraph |" in out
+    assert "| tool_repeat_rate |" in out
     # Same fake model, same tools, same guards: the offline scores must match exactly.
     rows = [line for line in out.splitlines() if line.startswith("| ") and "latency" not in line]
     for row in rows[1:]:

@@ -61,7 +61,8 @@ class AgentRun(models.Model):
     cited_chunks = models.ManyToManyField("documents.Chunk", blank=True, related_name="+")
     # Every Chunk a tool showed the model; only these can be cited.
     seen_chunk_ids = models.JSONField(default=list)
-    # One entry per tool call: {"step", "tool", "arguments", "is_error", "result_count", "latency_ms"}.
+    # One entry per tool call: {"step", "tool", "arguments", "is_error", "repeated", "result_count",
+    # "latency_ms"}. Runs saved before ADR 0013 have no "repeated".
     steps = models.JSONField(default=list)
     provider = models.CharField(max_length=32)
     model = models.CharField(max_length=100)

@@ -11,6 +11,8 @@ Agent behaviour:
 - tool_error_rate: share of tool calls the agent got wrong (unknown tool, bad arguments, bad ids).
 - expected_tool_rate: share of runs, among cases that name tools (e.g. calculate), that used them.
   Reported, not gated: the offline model can't do arithmetic.
+- tool_repeat_rate: share of tool calls that repeated an earlier call in the same run, and so were
+  not run again (ADR 0013). Reported, not gated: the offline model never repeats a call.
 Plus mean model calls and tool calls per run, p95 latency and the total cost.
 """
 
@@ -46,6 +48,7 @@ class AgentCaseResult:
     completed: bool
     tool_calls: int
     tool_errors: int
+    tool_repeats: int
     model_calls: int
     used_expected_tools: bool | None
     latency_ms: int
@@ -88,6 +91,9 @@ class AgentEvalReport:
                 sum(c.tool_errors for c in self.cases) / tool_calls if tool_calls else 0.0, 3
             ),
             "expected_tool_rate": round(self._rate(expected), 3),
+            "tool_repeat_rate": round(
+                sum(c.tool_repeats for c in self.cases) / tool_calls if tool_calls else 0.0, 3
+            ),
             "mean_model_calls": round(sum(c.model_calls for c in self.cases) / n, 2),
             "mean_tool_calls": round(tool_calls / n, 2),
             "p95_latency_ms": p95,
@@ -135,6 +141,7 @@ def _score(case: dict, run: AgentRun, doc_ids: dict[str, int]) -> AgentCaseResul
         completed=run.status == AgentRun.Status.ANSWERED,
         tool_calls=len(run.steps),
         tool_errors=sum(1 for s in run.steps if s["is_error"]),
+        tool_repeats=sum(1 for s in run.steps if s["repeated"]),
         model_calls=run.model_calls,
         used_expected_tools=all(t in tools_used for t in expected_tools) if expected_tools else None,
         latency_ms=run.latency_ms,

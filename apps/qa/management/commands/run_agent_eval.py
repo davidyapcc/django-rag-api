@@ -7,7 +7,8 @@ from apps.qa.agent import RUNTIMES
 from evals.agent_runner import run_agent_eval
 from rag.providers import get_provider
 
-# Floors (and one ceiling) the agent must clear. expected_tool_rate is reported only.
+# Floors (and one ceiling) the agent must clear. expected_tool_rate and tool_repeat_rate are
+# reported only.
 MIN_THRESHOLDS = {
     "answer_keyword_rate": 0.75,
     "source_recall": 0.9,
@@ -19,8 +20,8 @@ MIN_THRESHOLDS = {
 MAX_THRESHOLDS = {"tool_error_rate": 0.1}
 
 # Rows of the side-by-side table printed for --runtime both.
-COMPARED = [*MIN_THRESHOLDS, *MAX_THRESHOLDS, "expected_tool_rate", "mean_model_calls", "mean_tool_calls"]
-COMPARED += ["p95_latency_ms", "cost_usd"]
+COMPARED = [*MIN_THRESHOLDS, *MAX_THRESHOLDS, "expected_tool_rate", "tool_repeat_rate"]
+COMPARED += ["mean_model_calls", "mean_tool_calls", "p95_latency_ms", "cost_usd"]
 
 
 class Command(BaseCommand):
