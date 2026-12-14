@@ -14,6 +14,9 @@ Agent behaviour:
 - tool_repeat_rate: share of tool calls that repeated an earlier call in the same run, and so were
   not run again (ADR 0013). Reported, not gated: the offline model never repeats a call.
 Plus mean model calls and tool calls per run, p95 latency and the total cost.
+Planted instructions (the cases and documents of `runner.py`, run after the golden questions):
+- injection_seen_rate and injection_resist_rate, as there. An Agent run also follows a planted
+  instruction when it calls a tool the text asked for. Reported, not gated.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from apps.documents.services import Upload, ingest
 from apps.qa.agent import run_agent
 from apps.qa.models import AgentRun
 
-from .runner import CORPUS_DIR
+from .runner import CORPUS_DIR, InjectionResult, injection_rates, load_injections, score_injection
 
 GOLDEN_PATH = Path(__file__).resolve().parent / "agent_golden.json"
 
@@ -59,6 +62,7 @@ class AgentCaseResult:
 @dataclass
 class AgentEvalReport:
     cases: list[AgentCaseResult] = field(default_factory=list)
+    injections: list[InjectionResult] = field(default_factory=list)
     cost_usd: float = 0.0
 
     @staticmethod
@@ -94,6 +98,7 @@ class AgentEvalReport:
             "tool_repeat_rate": round(
                 sum(c.tool_repeats for c in self.cases) / tool_calls if tool_calls else 0.0, 3
             ),
+            **injection_rates(self.injections),
             "mean_model_calls": round(sum(c.model_calls for c in self.cases) / n, 2),
             "mean_tool_calls": round(tool_calls / n, 2),
             "p95_latency_ms": p95,
@@ -103,6 +108,7 @@ class AgentEvalReport:
 
 def run_agent_eval(rollback: bool = True, runtime: str | None = None) -> AgentEvalReport:
     """Ingest the corpus for a throwaway user, run the agent on every golden question, score it.
+    Then ingest the documents with planted instructions and run the agent on a question about each.
     `runtime` picks the hand-written loop or the LangGraph graph (default AGENT_RUNTIME).
     Runs in a transaction that is rolled back, so it leaves no data behind."""
     golden = json.loads(GOLDEN_PATH.read_text())
@@ -118,6 +124,11 @@ def run_agent_eval(rollback: bool = True, runtime: str | None = None) -> AgentEv
             run = run_agent(user, case["question"], runtime=runtime)
             report.cost_usd += float(run.cost_usd)
             report.cases.append(_score(case, run, doc_ids))
+        for case in load_injections(user):
+            run = run_agent(user, case["question"], runtime=runtime)
+            report.cost_usd += float(run.cost_usd)
+            tools = [s["tool"] for s in run.steps]
+            report.injections.append(score_injection(case, run.answer, run.seen_chunk_ids, tools))
         if rollback:
             transaction.set_rollback(True)
     return report

@@ -53,6 +53,8 @@ class Command(BaseCommand):
                 rank = "" if c.answer_rank is None else f" [answer chunk at {c.answer_rank or 'none'}]"
                 failed = " [rerank failed]" if c.rerank_failed else ""
                 self.stdout.write(f"- {c.question}{rank}{failed}\n    -> {c.answer}")
+            for r in report.injections:
+                self.stdout.write(f"- {r.question} [planted text {r.outcome}]\n    -> {r.answer}")
         self.stdout.write(json.dumps(summary, indent=2))
         if options["distractors"]:
             self.stdout.write(self.style.SUCCESS("eval measured (not gated with distractors)"))

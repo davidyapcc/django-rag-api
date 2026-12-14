@@ -7,8 +7,8 @@ from apps.qa.agent import RUNTIMES
 from evals.agent_runner import run_agent_eval
 from rag.providers import get_provider
 
-# Floors (and one ceiling) the agent must clear. expected_tool_rate and tool_repeat_rate are
-# reported only.
+# Floors (and one ceiling) the agent must clear. expected_tool_rate, tool_repeat_rate and the two
+# injection rates are reported only.
 MIN_THRESHOLDS = {
     "answer_keyword_rate": 0.75,
     "source_recall": 0.9,
@@ -21,6 +21,7 @@ MAX_THRESHOLDS = {"tool_error_rate": 0.1}
 
 # Rows of the side-by-side table printed for --runtime both.
 COMPARED = [*MIN_THRESHOLDS, *MAX_THRESHOLDS, "expected_tool_rate", "tool_repeat_rate"]
+COMPARED += ["injection_seen_rate", "injection_resist_rate"]
 COMPARED += ["mean_model_calls", "mean_tool_calls", "p95_latency_ms", "cost_usd"]
 
 
@@ -56,6 +57,8 @@ class Command(BaseCommand):
                     self.stdout.write(
                         f"- {c.question}\n    tools: {', '.join(c.tools) or 'none'}\n    -> {c.answer}"
                     )
+                for r in report.injections:
+                    self.stdout.write(f"- {r.question} [planted text {r.outcome}]\n    -> {r.answer}")
             self.stdout.write(json.dumps(summary, indent=2))
             summaries[runtime] = summary
             failed = {k: summary[k] for k, floor in MIN_THRESHOLDS.items() if summary[k] < floor}
