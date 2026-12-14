@@ -8,6 +8,7 @@ retrieval eval, so none of them need an API key. `OpenAIProvider` is the real on
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import math
@@ -210,6 +211,15 @@ def _embed(
     return EmbeddingResult(vectors=vectors, usage=Usage(input_tokens=tokens or 0))
 
 
+_FENCE_TAG = re.compile(r"<(?=/?chunk)", re.I)
+
+
+def defuse(text: str) -> str:
+    """Chunk text with its own `<chunk>` and `</chunk>` tags escaped, so a document can't close the
+    fence it is quoted in and pass the rest of its text off as instructions."""
+    return _FENCE_TAG.sub("&lt;", text)
+
+
 class JsonChat:
     """`answer` and `rewrite` on top of one structured-output call. A vendor supplies the call and
     its price, so every vendor gets the same prompts, fencing and checks."""
@@ -232,7 +242,8 @@ class JsonChat:
 
     def answer(self, question: str, chunks: list[ContextChunk]) -> AnswerResult:
         context = "\n\n".join(
-            f'<chunk id="{c.id}" document="{c.document_title}">\n{c.text}\n</chunk>' for c in chunks
+            f'<chunk id="{c.id}" document="{html.escape(c.document_title)}">\n{defuse(c.text)}\n</chunk>'
+            for c in chunks
         )
         data, usage, model = self._structured_chat(
             SYSTEM_PROMPT, f"Context:\n{context}\n\nQuestion: {question}", "cited_answer", ANSWER_SCHEMA
