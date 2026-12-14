@@ -21,7 +21,7 @@
     <ol>
       {% for s in run.steps %}
         <li><code>{{ s.tool }}</code>{% for k, v in s.arguments.items %}{% if v is not None %} <small class="muted">{{ k }}={{ v }}</small>{% endif %}{% endfor %}
-          · {% if s.is_error %}<span class="flash-error">error</span>{% else %}{{ s.result_count }} result{{ s.result_count|pluralize }}{% endif %}</li>
+          · {% if s.is_error %}<span class="flash-error">error</span>{% elif s.repeated %}<span class="muted">repeated, not run again</span>{% else %}{{ s.result_count }} result{{ s.result_count|pluralize }}{% endif %}</li>
       {% empty %}
         <li class="muted">No tools used.</li>
       {% endfor %}

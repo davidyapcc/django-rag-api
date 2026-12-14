@@ -75,6 +75,9 @@ class AgentStepSerializer(serializers.Serializer):
     tool = serializers.CharField()
     arguments = serializers.DictField()
     is_error = serializers.BooleanField()
+    repeated = serializers.BooleanField(
+        default=False, help_text="The same call already ran in this run, so it was not run again."
+    )
     result_count = serializers.IntegerField()
     latency_ms = serializers.IntegerField()
 

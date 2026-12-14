@@ -7,7 +7,8 @@ from apps.qa.agent import RUNTIMES
 from evals.agent_runner import run_agent_eval
 from rag.providers import get_provider
 
-# Floors (and one ceiling) the agent must clear. expected_tool_rate is reported only.
+# Floors (and one ceiling) the agent must clear. expected_tool_rate and tool_repeat_rate are
+# reported only.
 MIN_THRESHOLDS = {
     "answer_keyword_rate": 0.75,
     "source_recall": 0.9,

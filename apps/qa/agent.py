@@ -4,7 +4,8 @@ The model plans its own searches; this module owns everything else. Each tool is
 Owner here, so the model can't name another Owner's data. Every model call and every embedding
 goes through the Demo budget and the Allowance. Only Chunks a tool actually showed the model
 can be cited. The loop stops at AGENT_MAX_STEPS model calls, AGENT_MAX_TOOL_CALLS tool calls or
-AGENT_MAX_SECONDS, whichever comes first.
+AGENT_MAX_SECONDS, whichever comes first. A tool call that repeats an earlier one in the same run
+is not run again (ADR 0013).
 See ADR 0007.
 """
 
@@ -62,6 +63,10 @@ KEYWORD_ONLY = (
 STEP_LIMIT_ANSWER = "I couldn't finish researching this within the step limit. Try a narrower question."
 BUDGET_ANSWER = "The demo budget ran out before I could finish."
 TOOL_LIMIT = "tool call limit reached; answer now"
+REPEATED = (
+    "You already made this exact call in step {step}, and its result is above. It was not run again: "
+    "use that result, change the arguments, or call final_answer."
+)
 INVALID_FINAL = "invalid final_answer arguments"
 
 
@@ -233,6 +238,8 @@ class _Run:
     owner: Any
     document_ids: list[int] | None
     seen: dict[int, None] = field(default_factory=dict)  # ordered set of Chunk ids shown to the model
+    # Each tool call that ran, as (tool, validated arguments) -> the Step it ran in (ADR 0013).
+    ran: dict[tuple[str, str], int] = field(default_factory=dict)
     steps: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     embedding_tokens: int = 0
@@ -327,7 +334,11 @@ def _stored_arguments(arguments: dict) -> dict:
 
 def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
     """Validate and run one tool call for this run's Owner, inside its `execute_tool` span, and
-    record the Step. Both runtimes run their tools through here."""
+    record the Step. Both runtimes run their tools through here.
+
+    A call with the same tool and arguments as one that already ran in this run is not run again:
+    the result would be the same, and a search would be embedded and charged twice. The model is
+    pointed back to the result it has. The call still counts toward AGENT_MAX_TOOL_CALLS."""
     started = time.monotonic()
     with stage(
         f"execute_tool {call.name}",
@@ -336,7 +347,7 @@ def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
         gen_ai__tool__call__id=call.id,
         gen_ai__tool__type="function",
     ) as span:
-        count = 0
+        count, repeated = 0, False
         try:
             if call.name not in _TOOLS:
                 raise ToolError(f"unknown tool {call.name!r}")
@@ -348,17 +359,27 @@ def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
                     f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in exc.errors()
                 )
                 raise ToolError(f"invalid arguments: {problems}") from exc
-            content, count = fn(run, args)
+            # Validated arguments, so a default left out and the same default spelled out match.
+            key = (call.name, args.model_dump_json())
+            if key in run.ran:
+                repeated = True
+                content = REPEATED.format(step=run.ran[key])
+            else:
+                content, count = fn(run, args)
+                run.ran[key] = step  # only a call that worked: a failed one may be tried again
             result = ToolResult(call.id, content)
         except ToolError as exc:
             result = ToolResult(call.id, str(exc), is_error=True)
-        set_attributes(span, tool__is_error=result.is_error, tool__result_count=count)
+        set_attributes(
+            span, tool__is_error=result.is_error, tool__result_count=count, tool__repeated=repeated
+        )
     run.steps.append(
         {
             "step": step,
             "tool": call.name,
             "arguments": _stored_arguments(call.arguments),
             "is_error": result.is_error,
+            "repeated": repeated,
             "result_count": count,
             "latency_ms": int((time.monotonic() - started) * 1000),
         }

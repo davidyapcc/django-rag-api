@@ -254,6 +254,22 @@ def test_agent_mode_answers_and_shows_its_steps(guest_client):
     assert f"${spent:.6f} total".encode() in history
 
 
+def test_agent_mode_marks_a_repeated_tool_call(guest_client, monkeypatch):
+    from apps.qa import agent
+
+    from .test_agent import ScriptedModel, call, final, turn
+
+    model = ScriptedModel(
+        turn(call("calculate", expression="1 + 1")),
+        turn(call("calculate", 1, expression="1 + 1")),
+        turn(final("2", [])),
+    )
+    monkeypatch.setattr(agent, "get_agent_model", lambda: model)
+    resp = guest_client.post("/app/ask/", {"question": "q", "agent": "on"})
+    assert b"3 model calls, 2 tool calls" in resp.content
+    assert resp.content.count(b"repeated, not run again") == 1
+
+
 def test_agent_mode_errors_are_friendly(guest_client, settings, monkeypatch):
     from apps.qa import agent
 
