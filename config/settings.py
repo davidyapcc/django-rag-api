@@ -167,6 +167,7 @@ REST_FRAMEWORK = {
         "agent": env("THROTTLE_AGENT"),
         "upload": env("THROTTLE_UPLOAD"),
         "register": "10/hour",
+        "login": "20/hour",
         "guest": env("THROTTLE_GUEST"),
     },
 }

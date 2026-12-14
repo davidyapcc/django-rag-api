@@ -2,13 +2,14 @@ from django.contrib.auth import views as auth_views
 from django.urls import path
 
 from . import views
+from .throttle import limit_logins
 
 app_name = "web"
 
 urlpatterns = [
     path("", views.landing, name="landing"),
     path("guest/", views.start_guest, name="guest"),
-    path("login/", auth_views.LoginView.as_view(), name="login"),
+    path("login/", limit_logins(auth_views.LoginView.as_view()), name="login"),
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
     path("signup/", views.signup, name="signup"),
     path("app/", views.app, name="app"),
