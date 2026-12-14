@@ -20,8 +20,8 @@ MIN_THRESHOLDS = {
 MAX_THRESHOLDS = {"tool_error_rate": 0.1}
 
 # Rows of the side-by-side table printed for --runtime both.
-COMPARED = [*MIN_THRESHOLDS, *MAX_THRESHOLDS, "expected_tool_rate", "mean_model_calls", "mean_tool_calls"]
-COMPARED += ["p95_latency_ms", "cost_usd"]
+COMPARED = [*MIN_THRESHOLDS, *MAX_THRESHOLDS, "expected_tool_rate", "tool_repeat_rate"]
+COMPARED += ["mean_model_calls", "mean_tool_calls", "p95_latency_ms", "cost_usd"]
 
 
 class Command(BaseCommand):

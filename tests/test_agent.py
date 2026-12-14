@@ -431,6 +431,22 @@ def test_only_the_same_call_that_already_worked_is_a_repeat(user, coffee_doc, sc
     assert [s["is_error"] for s in run.steps] == [True, True, False, False, False, False]
 
 
+def test_a_call_that_found_nothing_may_be_run_again(user, scripted):
+    def ingest_then_search(results):
+        # Ingestion is asynchronous (ADR 0006): a Document can become ready while a run reads.
+        ingest(user, Upload("coffee.md", "text/markdown", COFFEE))
+        return turn(search("French press coarse grind", 1))(results)
+
+    model = scripted(
+        turn(search("French press coarse grind")), ingest_then_search, turn(final("Coarse.", []))
+    )
+    run = run_agent(user, "grind?")
+    empty, found = model.session.results
+    assert empty.content == "No matching chunks."
+    assert "coarse grind" in found.content
+    assert [s["repeated"] for s in run.steps] == [False, False]
+
+
 def test_a_repeat_still_counts_toward_the_tool_call_limit(user, scripted, settings):
     settings.AGENT_MAX_TOOL_CALLS = 2
     model = scripted(
@@ -640,6 +656,7 @@ def test_agent_eval_command_compares_both_runtimes(capsys):
     call_command("run_agent_eval", "--runtime", "both")
     out = capsys.readouterr().out
     assert "| metric | loop | langgraph |" in out
+    assert "| tool_repeat_rate |" in out
     # Same fake model, same tools, same guards: the offline scores must match exactly.
     rows = [line for line in out.splitlines() if line.startswith("| ") and "latency" not in line]
     for row in rows[1:]:

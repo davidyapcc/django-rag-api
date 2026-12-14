@@ -4,8 +4,8 @@ The model plans its own searches; this module owns everything else. Each tool is
 Owner here, so the model can't name another Owner's data. Every model call and every embedding
 goes through the Demo budget and the Allowance. Only Chunks a tool actually showed the model
 can be cited. The loop stops at AGENT_MAX_STEPS model calls, AGENT_MAX_TOOL_CALLS tool calls or
-AGENT_MAX_SECONDS, whichever comes first. A tool call that repeats an earlier one in the same run
-is not run again (ADR 0013).
+AGENT_MAX_SECONDS, whichever comes first. A tool call that repeats an earlier one in the same run,
+one that found something, is not run again (ADR 0013).
 See ADR 0007.
 """
 
@@ -238,7 +238,7 @@ class _Run:
     owner: Any
     document_ids: list[int] | None
     seen: dict[int, None] = field(default_factory=dict)  # ordered set of Chunk ids shown to the model
-    # Each tool call that ran, as (tool, validated arguments) -> the Step it ran in (ADR 0013).
+    # Each call that found something, as (tool, validated arguments) -> its Step (ADR 0013).
     ran: dict[tuple[str, str], int] = field(default_factory=dict)
     steps: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
@@ -336,9 +336,10 @@ def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
     """Validate and run one tool call for this run's Owner, inside its `execute_tool` span, and
     record the Step. Both runtimes run their tools through here.
 
-    A call with the same tool and arguments as one that already ran in this run is not run again:
-    the result would be the same, and a search would be embedded and charged twice. The model is
-    pointed back to the result it has. The call still counts toward AGENT_MAX_TOOL_CALLS."""
+    A call with the same tool and arguments as an earlier one in this run that found something is
+    not run again: a search would be embedded and charged twice for a result the model already has,
+    so it is pointed back to it. The call still counts toward AGENT_MAX_TOOL_CALLS. One that found
+    nothing may be run again, since a Document can become ready mid-run."""
     started = time.monotonic()
     with stage(
         f"execute_tool {call.name}",
@@ -366,7 +367,8 @@ def _execute(run: _Run, call: ToolCall, step: int) -> ToolResult:
                 content = REPEATED.format(step=run.ran[key])
             else:
                 content, count = fn(run, args)
-                run.ran[key] = step  # only a call that worked: a failed one may be tried again
+                if count:  # a call that failed or found nothing may be tried again
+                    run.ran[key] = step
             result = ToolResult(call.id, content)
         except ToolError as exc:
             result = ToolResult(call.id, str(exc), is_error=True)
