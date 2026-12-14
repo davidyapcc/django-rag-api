@@ -24,6 +24,15 @@ def test_forged_forwarded_for_does_not_reset_the_limit(api, settings, one_regist
 
 
 @pytest.mark.django_db
+def test_addresses_in_one_ipv6_block_share_a_limit(api, settings, one_register_an_hour):
+    settings.CLIENT_IP_HEADER = "HTTP_CF_CONNECTING_IP"
+
+    assert register(api, "2001:db8:1:1::1", "203.0.113.1") == 400
+    assert register(api, "2001:db8:1:1:ffff::2", "203.0.113.1") == 429
+    assert register(api, "2001:db8:1:2::1", "203.0.113.1") == 400
+
+
+@pytest.mark.django_db
 def test_header_is_ignored_unless_configured(api, settings, one_register_an_hour):
     settings.CLIENT_IP_HEADER = ""
 

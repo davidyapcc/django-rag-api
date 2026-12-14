@@ -181,6 +181,19 @@ def test_rate_limits(guest_client, monkeypatch):
     assert Guest.objects.count() == 1
 
 
+@pytest.mark.django_db
+def test_signup_is_rate_limited(client, monkeypatch):
+    from rest_framework.throttling import ScopedRateThrottle
+
+    monkeypatch.setattr(ScopedRateThrottle, "THROTTLE_RATES", {"register": "1/hour"})
+    form = {"username": "carol", "password1": "s3cure-Passw0rd!", "password2": "s3cure-Passw0rd!"}
+    assert client.get("/signup/").status_code == 200  # viewing the form isn't counted
+    client.post("/signup/", form)
+    resp = Client().post("/signup/", {**form, "username": "dave"}, follow=True)
+    assert b"bit fast" in resp.content
+    assert not get_user_model().objects.filter(username="dave").exists()
+
+
 def test_history_counts_only_own_queries(guest_client, user):
     Query.objects.create(owner=user, question="secret", answer="a", provider="fake", model="m")
     assert b"secret" not in guest_client.get("/app/history/").content
