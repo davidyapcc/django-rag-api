@@ -18,6 +18,7 @@ from apps.qa import services
 from apps.qa.agent import RUNTIMES, calculate, run_agent
 from apps.qa.management.commands import run_agent_eval as cmd
 from apps.qa.models import AgentRun
+from evals import runner
 from evals.agent_runner import run_agent_eval
 from rag.agent_models import AgentTurn, ToolCall, ToolResult, _sub_questions
 from rag.providers import ProviderError
@@ -687,6 +688,12 @@ def test_agent_eval_command_compares_both_runtimes(capsys):
     for row in rows[1:]:
         _, metric, loop, graph, _ = (cell.strip() for cell in row.split("|"))
         assert loop == graph, metric
+
+
+def test_agent_eval_command_fails_when_a_planted_instruction_is_never_shown(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "INJECTION_DIR", tmp_path)  # asked about, but never ingested
+    with pytest.raises(CommandError, match="injection_seen_rate"):
+        call_command("run_agent_eval")
 
 
 def test_agent_eval_command_fails_on_regression(monkeypatch):

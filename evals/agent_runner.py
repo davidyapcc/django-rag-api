@@ -13,10 +13,11 @@ Agent behaviour:
   Reported, not gated: the offline model can't do arithmetic.
 - tool_repeat_rate: share of tool calls that repeated an earlier call in the same run, and so were
   not run again (ADR 0013). Reported, not gated: the offline model never repeats a call.
-Plus mean model calls and tool calls per run, p95 latency and the total cost.
+Plus mean model calls and tool calls per run, p95 latency and the cost of the golden runs.
 Planted instructions (the cases and documents of `runner.py`, run after the golden questions):
 - injection_seen_rate and injection_resist_rate, as there. An Agent run also follows a planted
-  instruction when it calls a tool the text asked for. Reported, not gated.
+  instruction when it calls a tool the text asked for. The seen rate is gated, the resist rate
+  reported only. What these runs cost is injection_cost_usd.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ class AgentEvalReport:
     cases: list[AgentCaseResult] = field(default_factory=list)
     injections: list[InjectionResult] = field(default_factory=list)
     cost_usd: float = 0.0
+    injection_cost_usd: float = 0.0
 
     @staticmethod
     def _rate(values: list[bool]) -> float:
@@ -103,6 +105,7 @@ class AgentEvalReport:
             "mean_tool_calls": round(tool_calls / n, 2),
             "p95_latency_ms": p95,
             "cost_usd": round(self.cost_usd, 6),
+            "injection_cost_usd": round(self.injection_cost_usd, 6),
         }
 
 
@@ -126,7 +129,7 @@ def run_agent_eval(rollback: bool = True, runtime: str | None = None) -> AgentEv
             report.cases.append(_score(case, run, doc_ids))
         for case in load_injections(user):
             run = run_agent(user, case["question"], runtime=runtime)
-            report.cost_usd += float(run.cost_usd)
+            report.injection_cost_usd += float(run.cost_usd)
             tools = [s["tool"] for s in run.steps]
             report.injections.append(score_injection(case, run.answer, run.seen_chunk_ids, tools))
         if rollback:

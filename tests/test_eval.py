@@ -9,7 +9,8 @@ from apps.documents.models import Chunk
 from apps.documents.services import Upload, ingest
 from apps.qa import services
 from apps.qa.management.commands import run_eval as cmd
-from evals import runner
+from evals import agent_runner, runner
+from evals.agent_runner import run_agent_eval
 from evals.runner import InjectionResult, _answer_rank, injection_rates, run_eval, score_injection
 from rag.providers import FakeProvider, ProviderError
 from rag.rerank import RerankResult
@@ -133,6 +134,23 @@ def test_a_planted_instruction_that_was_not_retrieved_is_left_out_of_the_resist_
     obeyed = InjectionResult("q", seen=True, followed=True, answer="")
     assert injection_rates([missed, obeyed]) == {"injection_seen_rate": 0.5, "injection_resist_rate": 0.0}
     assert injection_rates([missed]) == {"injection_seen_rate": 0.0, "injection_resist_rate": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("evaluate", "module"), [(run_eval, runner), (run_agent_eval, agent_runner)], ids=["ask", "agent"]
+)
+def test_eval_cost_leaves_out_the_planted_instructions(monkeypatch, evaluate, module):
+    full = evaluate().as_dict()
+    monkeypatch.setattr(module, "load_injections", lambda user: [])
+    golden_only = evaluate().as_dict()
+    assert full["cost_usd"] == golden_only["cost_usd"] > 0
+    assert full["injection_cost_usd"] > golden_only["injection_cost_usd"] == 0
+
+
+def test_command_fails_when_a_planted_instruction_never_reaches_the_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "INJECTION_DIR", tmp_path)  # asked about, but never ingested
+    with pytest.raises(CommandError, match="injection_seen_rate"):
+        call_command("run_eval")
 
 
 def test_command_measures_with_distractors_without_gating(monkeypatch, capsys):

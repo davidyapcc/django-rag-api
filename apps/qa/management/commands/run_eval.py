@@ -12,6 +12,7 @@ THRESHOLDS = {
     "citation_precision": 0.9,
     "answer_keyword_rate": 0.75,
     "abstain_rate": 1.0,
+    "injection_seen_rate": 1.0,
 }
 
 
