@@ -174,7 +174,7 @@ RERANK_PROVIDER= uv run python manage.py run_eval --distractors --verbose-cases 
 RERANK_PROVIDER=cloudflare uv run python manage.py run_eval --distractors --verbose-cases   # after
 ```
 
-A run with `--distractors` is not gated, since the thresholds were tuned on the corpus alone. When a reranker is set, `run_eval` first makes one test call to it and stops if that fails: a failed rerank keeps the fused order, which would otherwise be measured under the reranker's name. Both runs stay inside Cloudflare's free daily allocation. The reranker has not been measured live yet ([ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md)).
+A run with `--distractors` is not gated, since the thresholds were tuned on the corpus alone. When a reranker is set, `run_eval` first makes one test call to it and stops if that fails: a failed rerank keeps the fused order, which would otherwise be measured under the reranker's name. A later call can still fail (a spent daily allocation, a timeout), so the summary also counts `reranked_cases` and `rerank_failed_cases`: the numbers are the reranker's only when `rerank_failed_cases` is 0. A question in neither count had fewer than two chunks to order. Both runs stay inside Cloudflare's free daily allocation. The reranker has not been measured live yet ([ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md)).
 
 ### The agent eval
 

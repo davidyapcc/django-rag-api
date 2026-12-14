@@ -78,6 +78,9 @@ class Retrieval:
     hits: list[RetrievedChunk]
     reranked: bool = False
     rerank_cost_usd: Decimal = Decimal(0)
+    # A reranker was set and could not be used, so `hits` are in the fused order. Neither flag is
+    # set when there was nothing to order (fewer than two candidates).
+    rerank_failed: bool = False
 
 
 def _vector_gate(owner, question_vector, top_k, max_distance, document_ids) -> list[tuple[int, float]]:
@@ -158,8 +161,9 @@ def search(
     rest of what the question cost."""
     try:
         reranker = get_reranker()
-    except ProviderError:
-        reranker = None  # logged where it was raised
+    except ProviderError:  # logged where it was raised
+        hits = retrieve(owner, question, question_vector, top_k, max_distance, document_ids)
+        return Retrieval(hits, rerank_failed=True)
     if reranker is None:
         return Retrieval(retrieve(owner, question, question_vector, top_k, max_distance, document_ids))
 
@@ -175,7 +179,7 @@ def search(
         except ProviderError as exc:
             logger.warning("rerank failed (%s), keeping the fused order", type(exc).__name__)
             set_attributes(span, reranked=False)
-            return Retrieval(pool[:top_k])
+            return Retrieval(pool[:top_k], rerank_failed=True)
         set_attributes(span, reranked=True, cost_usd=float(result.cost_usd))
     hits = [pool[i] for i in result.order()[:top_k]]
     return Retrieval(hits, reranked=True, rerank_cost_usd=result.cost_usd)
@@ -321,6 +325,7 @@ def _ask(
         latency_ms=int((time.monotonic() - started) * 1000),
     )
     query.cited_chunks.set(cited)
+    query.reranked, query.rerank_failed = retrieval.reranked, retrieval.rerank_failed
     budget.record(owner, query.cost_usd)
     logger.info(
         "ask query=%s retrieved=%d cited=%d cost_usd=%s latency_ms=%d",

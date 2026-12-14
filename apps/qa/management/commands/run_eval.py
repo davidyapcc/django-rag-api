@@ -41,11 +41,18 @@ class Command(BaseCommand):
         summary = report.as_dict()
         summary["provider"] = get_provider().name  # names the embedder too: "fake+cloudflare"
         summary["reranker"] = settings.RERANK_PROVIDER or "none"
+        if reranker:
+            # The test call can pass and a later one still fail (a spent allocation, a timeout).
+            # Those questions kept the fused order, so the numbers are the reranker's only when
+            # none failed. A question in neither count had fewer than two chunks to order.
+            summary["reranked_cases"] = sum(c.reranked for c in report.cases)
+            summary["rerank_failed_cases"] = sum(c.rerank_failed for c in report.cases)
         summary["distractors"] = options["distractors"]
         if options["verbose_cases"]:
             for c in report.cases:
                 rank = "" if c.answer_rank is None else f" [answer chunk at {c.answer_rank or 'none'}]"
-                self.stdout.write(f"- {c.question}{rank}\n    -> {c.answer}")
+                failed = " [rerank failed]" if c.rerank_failed else ""
+                self.stdout.write(f"- {c.question}{rank}{failed}\n    -> {c.answer}")
         self.stdout.write(json.dumps(summary, indent=2))
         if options["distractors"]:
             self.stdout.write(self.style.SUCCESS("eval measured (not gated with distractors)"))

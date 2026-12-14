@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -6,10 +7,12 @@ from django.core.management.base import CommandError
 
 from apps.documents.models import Chunk
 from apps.documents.services import Upload, ingest
+from apps.qa import services
 from apps.qa.management.commands import run_eval as cmd
 from evals import runner
 from evals.runner import _answer_rank, run_eval
 from rag.providers import ProviderError
+from rag.rerank import RerankResult
 
 from .conftest import COFFEE
 
@@ -89,6 +92,7 @@ def test_command_measures_with_distractors_without_gating(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert '"distractors": true' in out
     assert '"reranker": "none"' in out
+    assert "reranked_cases" not in out  # nothing to count without a reranker
     assert "[answer chunk at " in out
     assert "not gated" in out
 
@@ -115,7 +119,37 @@ def test_command_fails_when_the_rerank_call_fails(monkeypatch):
         call_command("run_eval", "--distractors")
 
 
-def test_command_names_the_reranker(settings, capsys):
+def _summary(out: str) -> dict:
+    return json.loads(out[out.index('{\n  "cases"') : out.rindex("}") + 1])
+
+
+def test_command_names_the_reranker_and_counts_what_it_ordered(settings, capsys):
     settings.RERANK_PROVIDER = "fake"
     call_command("run_eval", "--distractors")
-    assert '"reranker": "fake"' in capsys.readouterr().out
+    summary = _summary(capsys.readouterr().out)
+    assert summary["reranker"] == "fake"
+    assert 0 < summary["reranked_cases"] <= summary["cases"]
+    assert summary["rerank_failed_cases"] == 0
+
+
+def test_command_counts_the_reranks_that_fail_after_the_test_call(monkeypatch, capsys):
+    # The test call passes, then every question's rerank fails and keeps the fused order.
+    class FailsLater:
+        name = "fails-later"
+        calls = 0
+
+        def rerank(self, question, texts):
+            self.calls += 1
+            if self.calls > 1:
+                raise ProviderError("rerank failed")
+            return RerankResult([0.0] * len(texts))
+
+    reranker = FailsLater()
+    monkeypatch.setattr(cmd, "get_reranker", lambda: reranker)
+    monkeypatch.setattr(services, "get_reranker", lambda: reranker)
+    call_command("run_eval", "--distractors", "--verbose-cases")
+    out = capsys.readouterr().out
+    summary = _summary(out)
+    assert summary["reranked_cases"] == 0
+    assert summary["rerank_failed_cases"] > 0
+    assert "[rerank failed]" in out

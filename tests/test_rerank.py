@@ -12,6 +12,7 @@ import pytest
 from apps.documents.models import Chunk
 from apps.documents.services import Upload, ingest
 from apps.qa import services
+from apps.qa.models import Query
 from apps.qa.services import ask, retrieve, search
 from rag import providers, rerank
 from rag.providers import ProviderError
@@ -254,7 +255,7 @@ def test_without_a_reranker_search_is_retrieve(user, three_chunks, gate_limits):
     found = search(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert found.hits == retrieve(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert _ids(found.hits) == three_chunks[:2]
-    assert found.reranked is False
+    assert (found.reranked, found.rerank_failed) == (False, False)
     assert found.rerank_cost_usd == 0
 
 
@@ -265,7 +266,7 @@ def test_reranker_reorders_the_candidates_and_the_cut_to_top_k_comes_after(
     found = search(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert _ids(found.hits) == [three_chunks[1], three_chunks[2]]
     assert found.hits[0].distance == pytest.approx(0.2)  # what the gates measured is kept
-    assert found.reranked is True
+    assert (found.reranked, found.rerank_failed) == (True, False)
     assert found.rerank_cost_usd == Decimal("0.001")
     ((question, texts),) = reranker.calls
     assert question == OFF_TOPIC
@@ -288,7 +289,7 @@ def test_reranker_cannot_add_candidates_and_is_not_called_without_any(user, scri
     q = "What was the hottest water temperature ever recorded on the surface of Venus?"
     found = search(user, q, _vector(q), top_k=5, max_distance=FAR_AWAY)
     assert found.hits == []
-    assert found.reranked is False
+    assert (found.reranked, found.rerank_failed) == (False, False)  # nothing to order is no failure
     assert reranker.calls == []
 
 
@@ -305,7 +306,7 @@ def test_a_failed_rerank_keeps_the_fused_order(user, three_chunks, gate_limits, 
     scripted(error=ProviderError("upstream echoed: secret text"))
     found = search(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert _ids(found.hits) == three_chunks[:2]
-    assert found.reranked is False
+    assert (found.reranked, found.rerank_failed) == (False, True)
     assert found.rerank_cost_usd == 0
     assert "keeping the fused order" in caplog.text
     assert "secret" not in caplog.text
@@ -317,7 +318,7 @@ def test_a_reply_with_the_wrong_number_of_scores_keeps_the_fused_order(
     scripted(scores=[0.9])
     found = search(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert _ids(found.hits) == three_chunks[:2]
-    assert found.reranked is False
+    assert (found.reranked, found.rerank_failed) == (False, True)
 
 
 def test_a_misconfigured_reranker_keeps_the_fused_order(user, three_chunks, gate_limits, settings, caplog):
@@ -326,7 +327,7 @@ def test_a_misconfigured_reranker_keeps_the_fused_order(user, three_chunks, gate
     settings.CLOUDFLARE_API_TOKEN = ""
     found = search(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert _ids(found.hits) == three_chunks[:2]
-    assert found.reranked is False
+    assert (found.reranked, found.rerank_failed) == (False, True)
     assert "reranker setup failed" in caplog.text
 
 
@@ -355,12 +356,22 @@ def test_ask_stores_the_reranked_order_and_charges_the_rerank(user, coffee_and_t
     coffee, tea = coffee_and_tea
     before = ask(user, PRESS_QUESTION)
     assert before.retrieved_chunk_ids == [coffee, tea]
+    assert (before.reranked, before.rerank_failed) == (False, False)
 
     scripted(cost=Decimal("0.001"))  # prefers the later text, so the order flips
     after = ask(user, PRESS_QUESTION)
     assert after.retrieved_chunk_ids == [tea, coffee]
+    assert (after.reranked, after.rerank_failed) == (True, False)
     assert after.answer == before.answer
     assert after.cost_usd - before.cost_usd == Decimal("0.001")
+
+
+def test_ask_says_when_the_rerank_failed_without_storing_it(user, coffee_and_tea, scripted):
+    scripted(error=ProviderError("rerank failed"))
+    query = ask(user, PRESS_QUESTION)
+    assert query.retrieved_chunk_ids == coffee_and_tea  # the fused order
+    assert (query.reranked, query.rerank_failed) == (False, True)
+    assert Query.objects.get(pk=query.pk).rerank_failed is None  # not a column
 
 
 def test_ask_cites_only_retrieved_chunks_when_reranked_and_traces_no_content(

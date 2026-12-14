@@ -46,6 +46,10 @@ class CaseResult:
     # 1-based position of the first retrieved chunk that holds the answer; 0 when none was
     # retrieved; None when the question is unanswerable or no chunk holds every expected phrase.
     answer_rank: int | None = None
+    # How reranking went for this question (ADR 0012). Both stay False without a reranker, and
+    # when fewer than two chunks were retrieved, so there was nothing to order.
+    reranked: bool = False
+    rerank_failed: bool = False
 
 
 @dataclass
@@ -133,7 +137,19 @@ def run_eval(rollback: bool = True, distractors: bool = False) -> EvalReport:
             cited_docs = list(q.cited_chunks.values_list("document_id", flat=True))
             expected = case["document"]
             if expected is None:
-                report.cases.append(CaseResult(case["question"], None, 0, 0, None, not cited_docs, q.answer))
+                report.cases.append(
+                    CaseResult(
+                        case["question"],
+                        None,
+                        0,
+                        0,
+                        None,
+                        not cited_docs,
+                        q.answer,
+                        reranked=bool(q.reranked),
+                        rerank_failed=bool(q.rerank_failed),
+                    )
+                )
                 continue
             retrieved_docs = set(
                 Chunk.objects.filter(pk__in=q.retrieved_chunk_ids).values_list("document_id", flat=True)
@@ -150,6 +166,8 @@ def run_eval(rollback: bool = True, distractors: bool = False) -> EvalReport:
                     abstained=None,
                     answer=q.answer,
                     answer_rank=_answer_rank(q.retrieved_chunk_ids, want, case["expect"]),
+                    reranked=bool(q.reranked),
+                    rerank_failed=bool(q.rerank_failed),
                 )
             )
         if rollback:
