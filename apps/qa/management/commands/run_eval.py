@@ -4,7 +4,8 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from evals.runner import run_eval
-from rag.providers import get_provider
+from rag.providers import ProviderError, get_provider
+from rag.rerank import get_reranker
 
 THRESHOLDS = {
     "retrieval_hit_rate": 0.9,
@@ -27,6 +28,15 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        # A rerank that fails keeps the fused order without failing the question (ADR 0012), so a
+        # broken reranker would be measured under its own name. One call up front catches a bad
+        # setting, a bad token and a reply the adapter can't read.
+        try:
+            reranker = get_reranker()
+            if reranker:
+                reranker.rerank("ping", ["a", "b"])
+        except ProviderError as exc:
+            raise CommandError(f"the reranker is not working: {exc}") from exc
         report = run_eval(distractors=options["distractors"])
         summary = report.as_dict()
         summary["provider"] = get_provider().name  # names the embedder too: "fake+cloudflare"

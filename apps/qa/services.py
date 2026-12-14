@@ -2,7 +2,7 @@
 
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast
 
@@ -69,7 +69,6 @@ class RetrievedChunk:
     score: float  # reciprocal rank fusion; higher is better
     distance: float | None  # set when the Chunk passed the vector gate
     text_coverage: float | None  # set when the Chunk passed the full-text gate
-    rerank_score: float | None = None  # set when a reranker scored the Chunk (ADR 0012)
 
 
 @dataclass(frozen=True)
@@ -178,7 +177,7 @@ def search(
             set_attributes(span, reranked=False)
             return Retrieval(pool[:top_k])
         set_attributes(span, reranked=True, cost_usd=float(result.cost_usd))
-    hits = [replace(pool[i], rerank_score=result.scores[i]) for i in result.order()[:top_k]]
+    hits = [pool[i] for i in result.order()[:top_k]]
     return Retrieval(hits, reranked=True, rerank_cost_usd=result.cost_usd)
 
 

@@ -9,6 +9,7 @@ from apps.documents.services import Upload, ingest
 from apps.qa.management.commands import run_eval as cmd
 from evals import runner
 from evals.runner import _answer_rank, run_eval
+from rag.providers import ProviderError
 
 from .conftest import COFFEE
 
@@ -90,6 +91,28 @@ def test_command_measures_with_distractors_without_gating(monkeypatch, capsys):
     assert '"reranker": "none"' in out
     assert "[answer chunk at " in out
     assert "not gated" in out
+
+
+def test_command_fails_when_the_reranker_is_misconfigured(settings):
+    # A broken reranker keeps the fused order without failing a question, so the eval would
+    # report that order under the reranker's name.
+    settings.RERANK_PROVIDER = "cloudflare"
+    settings.CLOUDFLARE_ACCOUNT_ID = ""
+    settings.CLOUDFLARE_API_TOKEN = ""
+    with pytest.raises(CommandError, match="reranker is not working"):
+        call_command("run_eval", "--distractors")
+
+
+def test_command_fails_when_the_rerank_call_fails(monkeypatch):
+    class Broken:
+        name = "broken"
+
+        def rerank(self, question, texts):
+            raise ProviderError("rerank failed")
+
+    monkeypatch.setattr(cmd, "get_reranker", Broken)
+    with pytest.raises(CommandError, match="reranker is not working"):
+        call_command("run_eval", "--distractors")
 
 
 def test_command_names_the_reranker(settings, capsys):

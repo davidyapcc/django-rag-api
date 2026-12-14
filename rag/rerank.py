@@ -103,8 +103,7 @@ class CloudflareReranker:
             except urllib.error.HTTPError as exc:
                 # Never the body or the message: either can echo the question or a Chunk.
                 logger.warning("cloudflare rerank failed status=%s", exc.code)
-                transient = exc.code in (408, 409) or exc.code >= 500
-                raise ProviderError("rerank failed", transient=transient) from exc
+                raise ProviderError("rerank failed") from exc
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 # No connection, a timeout, a reply cut short, or a body that is not JSON.
                 logger.warning("cloudflare rerank failed error=%s", type(exc).__name__)

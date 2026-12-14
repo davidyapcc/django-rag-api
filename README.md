@@ -174,7 +174,7 @@ RERANK_PROVIDER= uv run python manage.py run_eval --distractors --verbose-cases 
 RERANK_PROVIDER=cloudflare uv run python manage.py run_eval --distractors --verbose-cases   # after
 ```
 
-A run with `--distractors` is not gated, since the thresholds were tuned on the corpus alone. Both runs stay inside Cloudflare's free daily allocation. The reranker has not been measured live yet ([ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md)).
+A run with `--distractors` is not gated, since the thresholds were tuned on the corpus alone. When a reranker is set, `run_eval` first makes one test call to it and stops if that fails: a failed rerank keeps the fused order, which would otherwise be measured under the reranker's name. Both runs stay inside Cloudflare's free daily allocation. The reranker has not been measured live yet ([ADR 0012](docs/adr/0012-a-reranker-orders-what-the-gates-let-through.md)).
 
 ### The agent eval
 
@@ -187,8 +187,6 @@ A run with `--distractors` is not gated, since the thresholds were tuned on the 
 | `citation_precision` | cited chunks come from the right documents | ≥ 0.90 |
 | `citation_recall` | every needed document is cited | ≥ 0.75 |
 | `abstain_rate` | unanswerable questions get no citations | 1.00 |
-| `answer_first_rate` | the first retrieved chunk is one that holds the answer | reported |
-| `answer_mrr` | mean reciprocal rank of the first retrieved chunk that holds the answer | reported |
 | `completion_rate` | runs end with `final_answer`, not the step limit | 1.00 |
 | `tool_error_rate` | tool calls with bad arguments, unknown tools or ids | ≤ 0.10 |
 | `expected_tool_rate` | runs that used the tool a case needs (e.g. `calculate`) | reported |

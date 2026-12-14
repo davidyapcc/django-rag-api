@@ -158,17 +158,14 @@ def test_cloudflare_unusable_reply_raises_and_logs_no_content(cloudflare, monkey
     assert "secret" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("status", "transient"), [(401, False), (429, False), (408, True), (500, True), (503, True)]
-)
-def test_cloudflare_status_sets_transient(cloudflare, monkeypatch, status, transient, caplog):
+@pytest.mark.parametrize("status", [401, 429, 503])
+def test_cloudflare_error_status_raises_and_logs_no_content(cloudflare, monkeypatch, status, caplog):
     error = urllib.error.HTTPError(
         "https://x.invalid", status, "secret text", Message(), io.BytesIO(b"secret")
     )
     _replies(monkeypatch, error=error)
-    with pytest.raises(ProviderError) as exc:
+    with pytest.raises(ProviderError):
         cloudflare.rerank("secret question", ["secret text"])
-    assert exc.value.transient is transient
     assert f"status={status}" in caplog.text
     assert "secret" not in caplog.text
 
@@ -176,9 +173,8 @@ def test_cloudflare_status_sets_transient(cloudflare, monkeypatch, status, trans
 @pytest.mark.parametrize("error", [urllib.error.URLError("secret text"), TimeoutError("secret text")])
 def test_cloudflare_network_failure_raises_and_logs_no_content(cloudflare, monkeypatch, error, caplog):
     _replies(monkeypatch, error=error)
-    with pytest.raises(ProviderError) as exc:
+    with pytest.raises(ProviderError):
         cloudflare.rerank("secret question", ["secret text"])
-    assert exc.value.transient is True
     assert type(error).__name__ in caplog.text
     assert "secret" not in caplog.text
 
@@ -260,7 +256,6 @@ def test_without_a_reranker_search_is_retrieve(user, three_chunks, gate_limits):
     assert _ids(found.hits) == three_chunks[:2]
     assert found.reranked is False
     assert found.rerank_cost_usd == 0
-    assert all(h.rerank_score is None for h in found.hits)
 
 
 def test_reranker_reorders_the_candidates_and_the_cut_to_top_k_comes_after(
@@ -269,7 +264,6 @@ def test_reranker_reorders_the_candidates_and_the_cut_to_top_k_comes_after(
     reranker = scripted(scores=[0.1, 0.9, 0.5], cost=Decimal("0.001"))
     found = search(user, OFF_TOPIC, [0.0], top_k=2, max_distance=1.0)
     assert _ids(found.hits) == [three_chunks[1], three_chunks[2]]
-    assert [h.rerank_score for h in found.hits] == [0.9, 0.5]
     assert found.hits[0].distance == pytest.approx(0.2)  # what the gates measured is kept
     assert found.reranked is True
     assert found.rerank_cost_usd == Decimal("0.001")
@@ -313,7 +307,6 @@ def test_a_failed_rerank_keeps_the_fused_order(user, three_chunks, gate_limits, 
     assert _ids(found.hits) == three_chunks[:2]
     assert found.reranked is False
     assert found.rerank_cost_usd == 0
-    assert all(h.rerank_score is None for h in found.hits)
     assert "keeping the fused order" in caplog.text
     assert "secret" not in caplog.text
 
