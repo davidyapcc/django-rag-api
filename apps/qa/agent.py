@@ -29,7 +29,7 @@ from apps.core import budget
 from apps.documents.models import Chunk, Document
 from rag.agent_models import FINAL_ANSWER, SEARCH, AgentModel, ToolCall, ToolResult, ToolSpec, get_agent_model
 from rag.pricing import embedding_cost, token_cost
-from rag.providers import ProviderError, defuse, get_provider
+from rag.providers import ProviderError, fence, get_provider
 from rag.tracing import set_attributes, stage
 from rag.types import Usage
 
@@ -168,9 +168,7 @@ class _FinalArgs(_Args):
 
 
 def _fence(chunk: Chunk) -> str:
-    title = html.escape(chunk.document.title)
-    header = f'<chunk id="{chunk.pk}" document_id="{chunk.document_id}" document="{title}">'
-    return f"{header}\n{defuse(chunk.text)}\n</chunk>"
+    return fence(chunk.pk, chunk.document.title, chunk.text, chunk.document_id)
 
 
 # --- calculate: a whitelist evaluator, never eval() -----------------------------------------------

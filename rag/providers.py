@@ -211,13 +211,21 @@ def _embed(
     return EmbeddingResult(vectors=vectors, usage=Usage(input_tokens=tokens or 0))
 
 
-_FENCE_TAG = re.compile(r"<(?=/?chunk)", re.I)
+_FENCE_TAG = re.compile(r"<(?=\s*/?\s*chunk)", re.I)
 
 
 def defuse(text: str) -> str:
-    """Chunk text with its own `<chunk>` and `</chunk>` tags escaped, so a document can't close the
-    fence it is quoted in and pass the rest of its text off as instructions."""
+    """Chunk text with its own `<chunk>` and `</chunk>` tags escaped, spaced spellings like
+    `</ chunk>` included, so a document can't close the fence it is quoted in and pass the rest of
+    its text off as instructions. Look-alike characters still pass; the system prompt covers those."""
     return _FENCE_TAG.sub("&lt;", text)
+
+
+def fence(chunk_id: int, title: str, text: str, document_id: int | None = None) -> str:
+    """One chunk as the model reads it. `/ask` and the agent's tools both build it here, so the
+    title and the text are escaped the same way on both paths."""
+    doc = "" if document_id is None else f' document_id="{document_id}"'
+    return f'<chunk id="{chunk_id}"{doc} document="{html.escape(title)}">\n{defuse(text)}\n</chunk>'
 
 
 class JsonChat:
@@ -241,10 +249,7 @@ class JsonChat:
             raise ProviderError("model returned invalid JSON", transient=False) from exc
 
     def answer(self, question: str, chunks: list[ContextChunk]) -> AnswerResult:
-        context = "\n\n".join(
-            f'<chunk id="{c.id}" document="{html.escape(c.document_title)}">\n{defuse(c.text)}\n</chunk>'
-            for c in chunks
-        )
+        context = "\n\n".join(fence(c.id, c.document_title, c.text) for c in chunks)
         data, usage, model = self._structured_chat(
             SYSTEM_PROMPT, f"Context:\n{context}\n\nQuestion: {question}", "cited_answer", ANSWER_SCHEMA
         )
