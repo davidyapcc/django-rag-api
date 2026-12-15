@@ -211,14 +211,16 @@ def _embed(
     return EmbeddingResult(vectors=vectors, usage=Usage(input_tokens=tokens or 0))
 
 
-_FENCE_TAG = re.compile(r"<(?=\s*/?\s*(?:chunk|query|question|answer))", re.I)
+# `(?:/\s*)?` and not `/?\s*`: two runs of `\s*` side by side retry every split of a long run of spaces.
+_FENCE_TAG = re.compile(r"<(?=\s*(?:/\s*)?(?:chunk|query|question|answer)\b)", re.I)
 
 
 def defuse(text: str) -> str:
     """Quoted text with the fences' own tags escaped (`<chunk>`, and the rewrite's `<query>`,
     `<question>` and `<answer>`), spaced spellings like `</ chunk>` included, so a document or an
     earlier answer can't close the fence it is quoted in and pass the rest of its text off as
-    instructions. Look-alike characters still pass; the system prompt covers those."""
+    instructions. Only whole tag names count, so `<answers>` or `i <chunks.length` is left alone.
+    Look-alike characters still pass; the system prompt covers those."""
     return _FENCE_TAG.sub("&lt;", text)
 
 

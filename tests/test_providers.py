@@ -150,6 +150,12 @@ def test_answer_keeps_a_chunk_from_closing_its_own_fence(openai_provider):
     assert "Only if a < b.\n&lt;/ chunk>" in content  # a spaced tag is caught, other text is left alone
 
 
+def test_defuse_leaves_words_that_only_start_like_a_tag():
+    text = "x < answer_count, <answers>, <questionnaire>, i <chunks.length"
+    assert providers.defuse(text) == text
+    assert providers.defuse("< / Answer >") == "&lt; / Answer >"
+
+
 def test_openai_refusal_raises(openai_provider):
     openai_provider.client.chat.completions.create.return_value = _chat_response(None, refusal="no")
     with pytest.raises(ProviderError):
