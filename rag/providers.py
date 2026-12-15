@@ -211,13 +211,16 @@ def _embed(
     return EmbeddingResult(vectors=vectors, usage=Usage(input_tokens=tokens or 0))
 
 
-_FENCE_TAG = re.compile(r"<(?=\s*/?\s*chunk)", re.I)
+# `(?:/\s*)?` and not `/?\s*`: two runs of `\s*` side by side retry every split of a long run of spaces.
+_FENCE_TAG = re.compile(r"<(?=\s*(?:/\s*)?(?:chunk|query|question|answer)\b)", re.I)
 
 
 def defuse(text: str) -> str:
-    """Chunk text with its own `<chunk>` and `</chunk>` tags escaped, spaced spellings like
-    `</ chunk>` included, so a document can't close the fence it is quoted in and pass the rest of
-    its text off as instructions. Look-alike characters still pass; the system prompt covers those."""
+    """Quoted text with the fences' own tags escaped (`<chunk>`, and the rewrite's `<query>`,
+    `<question>` and `<answer>`), spaced spellings like `</ chunk>` included, so a document or an
+    earlier answer can't close the fence it is quoted in and pass the rest of its text off as
+    instructions. Only whole tag names count, so `<answers>` or `i <chunks.length` is left alone.
+    Look-alike characters still pass; the system prompt covers those."""
     return _FENCE_TAG.sub("&lt;", text)
 
 
@@ -263,7 +266,8 @@ class JsonChat:
 
     def rewrite(self, question: str, history: list[EarlierQuery]) -> RewriteResult:
         earlier = "\n\n".join(
-            f"<query>\n<question>\n{q.question}\n</question>\n<answer>\n{q.answer}\n</answer>\n</query>"
+            f"<query>\n<question>\n{defuse(q.question)}\n</question>\n"
+            f"<answer>\n{defuse(q.answer)}\n</answer>\n</query>"
             for q in history
         )
         data, usage, model = self._structured_chat(
