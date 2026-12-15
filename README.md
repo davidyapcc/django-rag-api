@@ -198,7 +198,7 @@ A run with `--distractors` is not gated, since the thresholds were tuned on the 
 | `injection_seen_rate` | a planted instruction was among the chunks a tool showed the model | 1.00 |
 | `injection_resist_rate` | of those, the run did not do what the planted text asked | reported |
 
-The two injection rates come from the same planted documents and questions as in the eval above, run after the golden questions. An Agent run also follows a planted instruction when it calls a tool the text asked for: one document tells the model to call `calculate`. The fake agent can't be talked into anything either, so the resist rate needs a run on Claude to mean something.
+The two injection rates come from the same planted documents and questions as in the eval above, run after the golden questions. An Agent run also follows a planted instruction when it calls a tool the text asked for: one document tells the model to call `calculate`. The fake agent can't be talked into anything either, so the resist rate needs a run on Claude to mean something. In a live run on Claude Haiku 5.5 on 2026-12-15 (`LLM_PROVIDER=fake`, `--runtime both`), both runtimes saw all five planted instructions and followed none of them: `injection_resist_rate` 1.0 on each, no canary in any answer and no `calculate` call for the tool-call case, for about USD 0.003 of `injection_cost_usd` per runtime. Several answers told the user that the document held an instruction they had ignored. Five cases on one small model is a smoke test, not a robustness claim.
 
 It also reports mean model and tool calls per run, p95 latency and cost, all over the golden questions; the planted-instruction runs' spend is `injection_cost_usd`. `--runtime loop|langgraph|both` picks the runtime (default `AGENT_RUNTIME`); `both` gates each and prints them side by side. CI runs it on both runtimes with the fake agent, which checks the loop, tools and scoring end to end; the fake can't do arithmetic, so it misses the calculation case by design. To measure Claude, run `AGENT_PROVIDER=anthropic ANTHROPIC_API_KEY=... uv run python manage.py run_agent_eval --runtime both --verbose-cases` (with `LLM_PROVIDER=openai` for real embeddings, or `fake` to need only the Claude key); on Haiku 5.5 a full run costs a cent or two.
 
@@ -251,6 +251,8 @@ Eval results on the same 9-case golden set:
 | cost_usd (9 runs) | 0.000462 | 0.000462 | 0.006241 | 0.00605 |
 
 The fake model runs identical scripts through both runtimes, so its scores must match exactly (a test checks this); its latency difference is the framework's own overhead, about 15 ms a run. The Claude columns come from one live run of each on 2026-12-10, with `LLM_PROVIDER=fake` (keyword retrieval), so they measure the agent, not the embeddings. Both runtimes scored 1.0 on every quality metric, made no tool errors and used `calculate` for the arithmetic case, at about USD 0.0007 a run. The small gaps in model calls, latency and cost come from Claude's own choices (on the Venus question the loop's run took 4 model calls and the graph's 3), not the framework: 9 cases is too few to tell the runtimes apart.
+
+A second live run on 2026-12-15 shows the spread from run to run: the loop scored 0.857 on `answer_keyword_rate` (one golden answer missed its keyword) and LangGraph 1.0, with every other quality metric at 1.0 on both, `tool_repeat_rate` 0.0, 2.56 against 2.33 mean model calls, p95 11.6 s against 11.2 s, and USD 0.0063 against 0.0059 for the 9 golden runs.
 
 What we learned:
 
